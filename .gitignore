@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.log
+*.tar.gz
+state/
+.DS_Store
