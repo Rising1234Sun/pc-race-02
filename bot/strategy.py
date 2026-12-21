@@ -11,35 +11,40 @@ from .feeds import BarStats, QuoteSnap
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    # Core passive flash-wick limit sniper parameters (validated zero-lookahead 5m OOS)
-    min_wick_drop: float = 0.0165
-    atr_wick_mult: float = 4.8
+    # Core passive flash-wick sniper parameters (validated zero-lookahead 5m OOS Champion v2)
+    min_wick_drop: float = 0.0160
+    atr_wick_mult: float = 4.6
     max_wick_drop: float = 0.036
-    # Exit parameters
-    stop_loss_pct: float = 0.028
-    tp1_pct: float = 0.0095
-    tp1_share: float = 0.60
-    tp2_pct: float = 0.0190
-    trail_arm_pct: float = 0.0105
-    trail_dist_pct: float = 0.0072
-    breakeven_floor_pct: float = 0.0026
-    max_hold_sec: float = 5.0 * 3600.0
-    # Sizing & portfolio protection (MPPM gamma=10)
-    base_sym_frac: float = 0.16
-    max_sym_frac: float = 0.18
-    reclaim_sym_frac: float = 0.12
-    max_gross_frac: float = 0.62
+    tier2_extra_drop: float = 0.0085
+    # Exit parameters: partial TP1 lock + UNCAPPED trailing runner for #1 right-tail capture
+    stop_loss_pct: float = 0.032
+    tp1_pct: float = 0.0100
+    tp1_share: float = 0.35
+    tp2_pct: float = 0.0  # 0.0 = uncapped runner managed by ratcheting trailing stop
+    trail_arm_pct: float = 0.0115
+    trail_dist_pct: float = 0.0095
+    breakeven_floor_pct: float = 0.0028
+    max_hold_sec: float = 8.0 * 3600.0
+    # Sizing & portfolio protection (calibrated for Split 2 MPPM gamma=10 tournament convexity)
+    base_sym_frac: float = 0.23
+    max_sym_frac: float = 0.26
+    tier2_add_frac: float = 0.16
+    max_symbol_total_frac: float = 0.42
+    reclaim_sym_frac: float = 0.24
+    max_gross_frac: float = 1.05
     max_positions: int = 4
-    max_resting_bids: int = 9
-    max_resting_notional_frac: float = 1.45
-    buying_power_reserve_usd: float = 25000.0
-    # Correlated shock cap & drawdown circuit breaker
-    max_shock_fills: int = 2
+    max_resting_bids: int = 7
+    max_resting_notional_frac: float = 1.72
+    buying_power_reserve_usd: float = 20000.0
+    # Correlated shock cap & drawdown / profit-lock shields
+    max_shock_fills: int = 3
     shock_window_sec: float = 600.0
     shock_pause_sec: float = 1800.0
-    symbol_cooldown_sec: float = 4500.0
-    dd_half_size: float = 0.010
-    dd_flatten: float = 0.018
+    symbol_cooldown_sec: float = 4200.0
+    dd_half_size: float = 0.014
+    dd_flatten: float = 0.036
+    profit_lock_tight_pct: float = 0.022
+    profit_lock_half_size_pct: float = 0.032
     # Resting bid maintenance (anti-churn)
     bid_reprice_up_pct: float = 0.0045
     bid_reprice_down_pct: float = 0.0055
@@ -101,12 +106,14 @@ def compute_position_notional(
     cfg: StrategyConfig,
     dd: float,
     base_frac: float | None = None,
+    profit_pct: float = 0.0,
 ) -> float:
     atr_pct = stats.atr_5m_pct if stats is not None else 0.004
-    vol_scale = min(1.0, 0.0038 / max(atr_pct, 0.0022))
-    frac = (base_frac if base_frac is not None else cfg.base_sym_frac) * (0.65 + 0.35 * vol_scale)
-    frac = min(cfg.max_sym_frac, frac)
-    if dd >= cfg.dd_half_size:
+    vol_scale = min(1.0, 0.0040 / max(atr_pct, 0.0022))
+    frac = (base_frac if base_frac is not None else cfg.base_sym_frac) * (0.72 + 0.28 * vol_scale)
+    cap = max(cfg.max_sym_frac, base_frac or cfg.max_sym_frac)
+    frac = min(cap, frac)
+    if dd >= cfg.dd_half_size or profit_pct >= cfg.profit_lock_half_size_pct:
         frac *= 0.5
     return equity * frac
 
@@ -123,10 +130,11 @@ def plan_cycle(
     now = snap.now_ts
     time_to_end = cfg.race_end_ts - now
 
-    # Track peak equity and drawdown
+    # Track peak equity, drawdown, and cumulative return for profit-lock scaling
     peak_eq = max(float(state.get("peak_equity", snap.equity)), snap.equity)
     state["peak_equity"] = peak_eq
     dd = (peak_eq - snap.equity) / peak_eq if peak_eq > 0 else 0.0
+    profit_pct = (snap.equity / 100000.0) - 1.0
 
     pos_meta: dict[str, dict[str, Any]] = state.setdefault("positions", {})
     cooldowns: dict[str, float] = state.setdefault("cooldowns", {})
@@ -215,23 +223,25 @@ def plan_cycle(
         peak = float(meta["peak"])
         held_sec = now - float(meta["entry_ts"])
 
-        # Track further fills if a buy order partially filled in multiple pieces
+        # Track further fills if a buy order partially filled or Tier-2 deep-wick bid executed
         if qty > float(meta.get("initial_qty", qty)) * 1.05:
+            if p.get("avg_entry", 0.0) > 0:
+                meta["entry"] = p["avg_entry"]
+                meta["sl"] = max(float(meta["sl"]), meta["entry"] * (1.0 - cfg.stop_loss_pct))
             meta["initial_qty"] = qty
             if open_sells.get(sym):
                 for o in open_sells.get(sym, []):
                     actions.append(PlannedAction("cancel", sym, "rebalance_tp_after_add", order_id=str(o["id"])))
                 continue
 
-        # Detect if TP1 partially executed (qty dropped below 70% of initial_qty)
-        if not meta.get("tp1_done") and qty < float(meta.get("initial_qty", qty)) * 0.70:
+        # Detect if TP1 partially executed (qty dropped below 80% of initial_qty)
+        if not meta.get("tp1_done") and qty < float(meta.get("initial_qty", qty)) * 0.80:
             meta["tp1_done"] = True
             meta["sl"] = max(float(meta["sl"]), entry * (1.0 + cfg.breakeven_floor_pct))
 
-        # Ratchet trailing stop once peak exceeds trail_arm_pct
+        # Ratchet trailing stop once peak exceeds trail_arm_pct (tighter when leading >= +2.2%)
         peak_ret = (peak - entry) / entry if entry > 0 else 0.0
-        profit_lock_tight = (snap.equity / 100000.0 - 1.0) >= 0.012
-        trail_dist = cfg.trail_dist_pct * (0.80 if profit_lock_tight else 1.0)
+        trail_dist = cfg.trail_dist_pct * (0.72 if profit_pct >= cfg.profit_lock_tight_pct else 1.0)
         if peak_ret >= cfg.trail_arm_pct:
             new_sl = max(entry * (1.0 + cfg.breakeven_floor_pct), peak * (1.0 - trail_dist))
             if new_sl > float(meta["sl"]):
@@ -239,8 +249,8 @@ def plan_cycle(
 
         # Trigger hard stop-loss / trailing stop immediately via market sell
         if cur_bid <= float(meta["sl"]):
-            for o in open_sells.get(sym, []):
-                actions.append(PlannedAction("cancel", sym, "cancel_tp_for_stop", order_id=str(o["id"])))
+            for o in open_sells.get(sym, []) + open_buys.get(sym, []):
+                actions.append(PlannedAction("cancel", sym, "cancel_open_for_stop", order_id=str(o["id"])))
             actions.append(PlannedAction("market_sell", sym, f"stop_exit_bid_{cur_bid:.6g}", qty=qty))
             cooldowns[sym] = now + cfg.symbol_cooldown_sec
             continue
@@ -248,33 +258,28 @@ def plan_cycle(
         # Time horizon exit (respect cross-venue lead if Kraken bid is lagging upward move)
         if held_sec >= cfg.max_hold_sec:
             if q.lead_bps > 2.5 and held_sec < cfg.max_hold_sec + 600.0:
-                pass  # brief patience while Kraken catches up to Binance/Coinbase
+                pass
             else:
-                for o in open_sells.get(sym, []):
-                    actions.append(PlannedAction("cancel", sym, "cancel_tp_for_timeout", order_id=str(o["id"])))
+                for o in open_sells.get(sym, []) + open_buys.get(sym, []):
+                    actions.append(PlannedAction("cancel", sym, "cancel_open_for_timeout", order_id=str(o["id"])))
                 actions.append(PlannedAction("market_sell", sym, "time_exit", qty=qty))
                 cooldowns[sym] = now + cfg.symbol_cooldown_sec
                 continue
 
-        # Ensure resting TP1 / TP2 limit sells are placed so snapbacks fill as maker (0 spread)
-        existing_sell_qty = sum(
-            max(0.0, float(o.get("qty", 0.0)) - float(o.get("filled_qty", 0.0)))
-            for o in open_sells.get(sym, [])
-        )
-        uncovered_qty = qty - existing_sell_qty
-        if uncovered_qty > qty * 0.15 and not open_sells.get(sym):
-            if not meta.get("tp1_done"):
-                q1 = qty * cfg.tp1_share
+        # Post TP1 partial maker limit sell (35%); leave 65% UNCAPPED for trailing runner (unless tp2_pct > 0)
+        if not meta.get("tp1_done") and not open_sells.get(sym):
+            q1 = qty * cfg.tp1_share
+            tp1_px = entry * (1.0 + cfg.tp1_pct)
+            if q1 > 0:
+                actions.append(PlannedAction("limit_sell", sym, "tp1_maker", qty=q1, limit_price=tp1_px))
+            if cfg.tp2_pct > 0:
                 q2 = qty - q1
-                tp1_px = entry * (1.0 + cfg.tp1_pct)
                 tp2_px = entry * (1.0 + cfg.tp2_pct)
-                if q1 > 0:
-                    actions.append(PlannedAction("limit_sell", sym, "tp1_maker", qty=q1, limit_price=tp1_px))
                 if q2 > 0:
                     actions.append(PlannedAction("limit_sell", sym, "tp2_maker", qty=q2, limit_price=tp2_px))
-            else:
-                tp2_px = entry * (1.0 + cfg.tp2_pct)
-                actions.append(PlannedAction("limit_sell", sym, "tp2_maker_rem", qty=qty, limit_price=tp2_px))
+        elif meta.get("tp1_done") and cfg.tp2_pct > 0 and not open_sells.get(sym):
+            tp2_px = entry * (1.0 + cfg.tp2_pct)
+            actions.append(PlannedAction("limit_sell", sym, "tp2_maker_rem", qty=qty, limit_price=tp2_px))
 
     # 4. Pre-deadline entry cutoff or correlated-shock pause -> cancel resting buys
     if time_to_end <= cfg.stop_new_entries_sec_before_end or now < shock_pause_until:
@@ -320,10 +325,10 @@ def plan_cycle(
             sum(1 for st in bars.values() if st.ret_4h > 0.005) / max(1, len(bars))
         )
         broad_bull = (
-            btc_bar.ret_4h >= 0.022
+            btc_bar.ret_4h >= 0.018
             and btc_bar.above_ema6h
             and btc_bar.above_ema24h
-            and green_4h_share >= 0.75
+            and green_4h_share >= 0.70
         )
         for sym, st in bars.items():
             if sym in active_syms or now < float(cooldowns.get(sym, 0.0)):
@@ -331,24 +336,26 @@ def plan_cycle(
             q = quotes.get(sym)
             if q is None or q.spread_bps > 5.0 or q.lead_bps < 0.0:
                 continue
-            flush_reclaim = (st.ret_4h < -0.045 or st.ret_1h < -0.028) and st.vol_ratio_15m >= 2.1
-            deep24_reclaim = st.ret_24h < -0.060 and st.reclaim_1h_high
+            flush_reclaim = (st.ret_4h < -0.042 or st.ret_1h < -0.026) and st.vol_ratio_15m >= 2.0
+            deep24_reclaim = st.ret_24h < -0.058 and st.reclaim_1h_high
             if (flush_reclaim or deep24_reclaim) and st.last_bar_green and st.tbi_15m >= 0.10:
                 funding_bonus = 0.015 if q.funding_bps < -0.5 else 0.0
                 score = 10.0 + (-min(st.ret_4h, st.ret_24h * 0.5)) + st.tbi_15m * 0.05 + funding_bonus
                 reclaim_cands.append((score, sym, "confirmed_capitulation_reclaim"))
-            elif broad_bull and st.above_ema6h and st.tbi_15m >= 0.14 and st.last_bar_green:
+            elif broad_bull and st.above_ema6h and st.tbi_15m >= 0.12 and st.last_bar_green:
                 rel_strength = st.ret_4h - btc_bar.ret_4h
-                if rel_strength >= 0.0:
+                if rel_strength >= -0.002:
                     score = 5.0 + rel_strength + st.tbi_15m * 0.05
                     reclaim_cands.append((score, sym, "confirmed_broad_rally"))
         if reclaim_cands:
             reclaim_cands.sort(reverse=True)
             _, best_sym, entry_reason = reclaim_cands[0]
             notional = min(
-                compute_position_notional(snap.equity, bars.get(best_sym), cfg, dd, base_frac=cfg.reclaim_sym_frac),
+                compute_position_notional(
+                    snap.equity, bars.get(best_sym), cfg, dd, base_frac=cfg.reclaim_sym_frac, profit_pct=profit_pct
+                ),
                 avail_gross,
-                snap.cash * 0.90,
+                snap.cash * 0.92,
             )
             if notional >= snap.equity * 0.05:
                 for o in open_buys.get(best_sym, []):
@@ -357,14 +364,53 @@ def plan_cycle(
                 avail_gross -= notional
                 real_positions.append(best_sym)
 
-    # 7. Primary Engine 1: Passive Flash-Wick Resting Limit Sniper
+    # 7. Primary Engine 1: Tier-2 Deep-Wick Add-On on active positions + Tier-1 Resting Flash-Wick Bids
+    bp_budget = min(
+        max(0.0, snap.buying_power - cfg.buying_power_reserve_usd),
+        snap.equity * cfg.max_resting_notional_frac,
+    )
+    reserved_notional = 0.0
+    bid_meta: dict[str, dict[str, Any]] = state.setdefault("resting_bids", {})
+    tier2_active_syms: set[str] = set()
+
+    # Post Tier-2 deep-wick scale-in bid (-0.85% below Tier-1 entry) for fresh un-scaled positions
+    if dd < cfg.dd_half_size and profit_pct < cfg.profit_lock_half_size_pct:
+        for sym in sorted(real_positions):
+            meta = pos_meta.get(sym)
+            q = quotes.get(sym)
+            if not meta or not q or meta.get("tp1_done"):
+                continue
+            cur_val = snap.positions[sym]["qty"] * q.kraken_mid
+            if cur_val >= snap.equity * (cfg.max_symbol_total_frac - 0.05):
+                continue
+            add_notional = min(
+                snap.equity * cfg.tier2_add_frac,
+                max(0.0, snap.equity * cfg.max_symbol_total_frac - cur_val),
+                avail_gross,
+                snap.cash * 0.90,
+            )
+            t2_px = float(meta["entry"]) * (1.0 - cfg.tier2_extra_drop)
+            if add_notional >= snap.equity * 0.05 and reserved_notional + add_notional <= bp_budget and t2_px < q.kraken_bid:
+                tier2_active_syms.add(sym)
+                existing = open_buys.get(sym, [])
+                if len(existing) == 1:
+                    reserved_notional += float(existing[0].get("qty", 0.0)) * float(existing[0].get("limit_price", 0.0))
+                else:
+                    for o in existing:
+                        actions.append(PlannedAction("cancel", sym, "dedup_tier2", order_id=str(o["id"])))
+                    actions.append(
+                        PlannedAction("limit_buy", sym, "tier2_deep_wick_add", qty=add_notional / t2_px, limit_price=t2_px)
+                    )
+                    reserved_notional += add_notional
+
     if len(real_positions) >= cfg.max_positions or avail_gross < snap.equity * 0.05:
         for sym, orders in open_buys.items():
-            for o in orders:
-                actions.append(PlannedAction("cancel", sym, "at_capacity_clear_bids", order_id=str(o["id"])))
+            if sym not in tier2_active_syms:
+                for o in orders:
+                    actions.append(PlannedAction("cancel", sym, "at_capacity_clear_bids", order_id=str(o["id"])))
         return actions
 
-    # Rank eligible symbols for resting flash-wick bids (tight spread + active volatility)
+    # Rank eligible symbols for resting Tier-1 flash-wick bids (tight spread + active volatility)
     eligible: list[tuple[float, str, float]] = []
     for sym, q in quotes.items():
         if sym in active_syms or now < float(cooldowns.get(sym, 0.0)):
@@ -373,7 +419,6 @@ def plan_cycle(
             continue
         st = bars.get(sym)
         atr_pct = st.atr_5m_pct if st is not None else 0.0035
-        # Prefer tight-spread liquid pairs with sufficient intraday motion to wick and bounce
         prio = (1.0 if sym in ("BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD") else 0.75)
         score = prio + min(atr_pct * 100.0, 1.2) - q.spread_bps * 0.04
         if q.funding_bps < -0.5:
@@ -384,30 +429,21 @@ def plan_cycle(
     eligible.sort(reverse=True)
     target_syms = {sym: drop for _, sym, drop in eligible[: cfg.max_resting_bids]}
 
-    # Cancel resting buys on symbols no longer eligible or in active positions
+    # Cancel resting buys on symbols no longer eligible (preserve Tier-2 add-ons!)
     for sym, orders in open_buys.items():
-        if sym not in target_syms:
+        if sym not in target_syms and sym not in tier2_active_syms:
             for o in orders:
                 actions.append(PlannedAction("cancel", sym, "symbol_not_in_bid_set", order_id=str(o["id"])))
-
-    # Maintain resting flash-wick bids within strict buying-power & cash headroom
-    bp_budget = min(
-        max(0.0, snap.buying_power - cfg.buying_power_reserve_usd),
-        snap.equity * cfg.max_resting_notional_frac,
-    )
-    reserved_notional = 0.0
-    bid_meta: dict[str, dict[str, Any]] = state.setdefault("resting_bids", {})
 
     for _, sym, drop in eligible[: cfg.max_resting_bids]:
         q = quotes[sym]
         target_px = q.kraken_mid * (1.0 - drop)
         notional = min(
-            compute_position_notional(snap.equity, bars.get(sym), cfg, dd),
+            compute_position_notional(snap.equity, bars.get(sym), cfg, dd, profit_pct=profit_pct),
             avail_gross,
-            snap.cash * 0.90,
+            snap.cash * 0.92,
         )
         if notional < snap.equity * 0.05 or reserved_notional + notional > bp_budget:
-            # Cancel existing if over budget
             for o in open_buys.get(sym, []):
                 actions.append(PlannedAction("cancel", sym, "bp_budget_trim", order_id=str(o["id"])))
             continue
@@ -419,10 +455,6 @@ def plan_cycle(
             meta = bid_meta.get(sym, {})
             placed_ts = float(meta.get("placed_ts", now - 999.0))
             age = now - placed_ts
-            # Anti-churn reprice:
-            # - Move UP if market rallied >= 0.45% above our anchor
-            # - Move DOWN ONLY after slow bleed (>= 10m old & down >= 0.55%) so fast flash wicks FILL!
-            # - Refresh if older than 20 minutes
             moved_up = cur_px > 0 and (target_px / cur_px - 1.0) >= cfg.bid_reprice_up_pct
             slow_bleed_down = (
                 cur_px > 0

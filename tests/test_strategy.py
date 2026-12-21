@@ -97,10 +97,10 @@ class TestStrategyPlanner(unittest.TestCase):
         state: dict = {}
         acts = plan_cycle(snap, quotes, bars, state, self.cfg)
         buys = [a for a in acts if a.kind == "limit_buy"]
-        self.assertGreaterEqual(len(buys), 8)
-        self.assertLessEqual(len(buys), 9)
+        self.assertGreaterEqual(len(buys), 6)
+        self.assertLessEqual(len(buys), 7)
         total_notional = sum((a.qty or 0.0) * (a.limit_price or 0.0) for a in buys)
-        self.assertLessEqual(total_notional, 145000.0 + 1.0)
+        self.assertLessEqual(total_notional, 172000.0 + 1.0)
         for a in buys:
             q = quotes[a.symbol]
             self.assertLess(a.limit_price, q.kraken_mid * 0.985)
@@ -148,15 +148,20 @@ class TestStrategyPlanner(unittest.TestCase):
         state: dict = {}
         acts = plan_cycle(snap, quotes, bars, state, self.cfg)
         sells = [a for a in acts if a.kind == "limit_sell"]
-        self.assertEqual(len(sells), 2)
-        self.assertAlmostEqual(sum(a.qty or 0.0 for a in sells), 10.0, places=6)
+        # Uncapped runner mode: posts TP1 partial maker sell (35%) and leaves 65% uncapped for trailing stop
+        self.assertEqual(len(sells), 1)
+        self.assertAlmostEqual(sells[0].qty or 0.0, 3.5, places=6)
+        # Also posts Tier-2 deep-wick add-on limit buy below entry
+        t2_buys = [a for a in acts if a.kind == "limit_buy" and a.reason == "tier2_deep_wick_add"]
+        self.assertEqual(len(t2_buys), 1)
+        self.assertLess(t2_buys[0].limit_price, 1500.0)
 
         # Simulate price dropping below stop-loss -> cancels open TPs and market sells
-        quotes_sl = {"ETH-USD": make_quote("ETH-USD", 1450.0, 0.5)}
-        open_tp = {"id": "ord_tp1", "client_order_id": "mf1.11111111.2", "symbol": "ETH-USD", "side": "sell", "qty": "6", "filled_qty": "0", "limit_price": "1514.25"}
+        quotes_sl = {"ETH-USD": make_quote("ETH-USD", 1445.0, 0.5)}
+        open_tp = {"id": "ord_tp1", "client_order_id": "mf1.11111111.2", "symbol": "ETH-USD", "side": "sell", "qty": "3.5", "filled_qty": "0", "limit_price": "1515"}
         snap_sl = PortfolioSnapshot(
-            equity=99500.0, cash=85000.0, buying_power=170000.0,
-            positions={"ETH-USD": {"qty": 10.0, "avg_entry": 1500.0, "mark_price": 1450.0}},
+            equity=99400.0, cash=85000.0, buying_power=170000.0,
+            positions={"ETH-USD": {"qty": 10.0, "avg_entry": 1500.0, "mark_price": 1445.0}},
             open_orders=[open_tp], now_ts=self.now + 60.0
         )
         acts_sl = plan_cycle(snap_sl, quotes_sl, bars, state, self.cfg)
@@ -168,20 +173,22 @@ class TestStrategyPlanner(unittest.TestCase):
             "BTC-USD": make_quote("BTC-USD", 45000.0, 0.2),
             "ETH-USD": make_quote("ETH-USD", 1500.0, 0.5),
             "SOL-USD": make_quote("SOL-USD", 60.0, 1.5),
+            "XRP-USD": make_quote("XRP-USD", 0.75, 0.8),
         }
         bars = {s: make_bar(s, q.kraken_mid) for s, q in quotes.items()}
-        open_sol_bid = {"id": "ord_sol", "client_order_id": "mf1.11111111.3", "symbol": "SOL-USD", "side": "buy", "qty": "250", "limit_price": "58.8"}
+        open_xrp_bid = {"id": "ord_xrp", "client_order_id": "mf1.11111111.3", "symbol": "XRP-USD", "side": "buy", "qty": "25000", "limit_price": "0.735"}
         snap = PortfolioSnapshot(
-            equity=100000.0, cash=68000.0, buying_power=136000.0,
+            equity=100000.0, cash=35000.0, buying_power=70000.0,
             positions={
-                "BTC-USD": {"qty": 0.35, "avg_entry": 45000.0, "mark_price": 45000.0},
-                "ETH-USD": {"qty": 10.0, "avg_entry": 1500.0, "mark_price": 1500.0},
+                "BTC-USD": {"qty": 0.5, "avg_entry": 45000.0, "mark_price": 45000.0},
+                "ETH-USD": {"qty": 15.0, "avg_entry": 1500.0, "mark_price": 1500.0},
+                "SOL-USD": {"qty": 350.0, "avg_entry": 60.0, "mark_price": 60.0},
             },
-            open_orders=[open_sol_bid], now_ts=self.now
+            open_orders=[open_xrp_bid], now_ts=self.now
         )
         state: dict = {}
         acts = plan_cycle(snap, quotes, bars, state, self.cfg)
-        self.assertTrue(any(a.kind == "cancel" and a.order_id == "ord_sol" for a in acts))
+        self.assertTrue(any(a.kind == "cancel" and a.order_id == "ord_xrp" for a in acts))
         self.assertFalse(any(a.kind == "limit_buy" for a in acts))
 
     def test_gate_shield_fires_late_when_fills_low(self) -> None:
