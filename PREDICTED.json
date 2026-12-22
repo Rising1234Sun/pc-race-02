@@ -1,15 +1,15 @@
 {
-  "handle": "apex-pulse",
+  "handle": "vanguard-pulse",
   "order": {
-    "accepted_at": "2026-12-22T08:51:35.092135Z",
-    "agent_id": "agt_zak5joomf6uqnpqc36yt4kygkq",
+    "accepted_at": "2026-12-22T10:41:49.203453Z",
+    "agent_id": "agt_4lrc5ke6em3w6h5na5nyr33nvq",
     "asset_class": "crypto",
-    "client_order_id": "mf1:jp37ad6sb4qtamlsrjjaiw3xmslzrnn2mxkowjne",
-    "event_seq": 125562,
+    "client_order_id": "mf1:57ydaa4cy5temaph7hp3e735w6jdln5qspajk6ae",
+    "event_seq": 154297,
     "extended_hours": false,
     "fees": "0",
     "filled_qty": "0",
-    "id": "ord_rf7vyrn2g4k3ujznqhq4wcxg2y",
+    "id": "ord_zizksssgnwyqgxawnvwnvdgrje",
     "limit_price": "1",
     "order_class": "simple",
     "qty": "0.0001",
@@ -19,20 +19,20 @@
     "symbol": "BTC-USD",
     "time_in_force": "gtc",
     "type": "limit",
-    "updated_at": "2026-12-22T08:51:35.092135Z"
+    "updated_at": "2026-12-22T10:41:49.203453Z"
   },
   "receipt": {
-    "agent_id": "agt_zak5joomf6uqnpqc36yt4kygkq",
-    "body_hash": "d34942bbcdb4dc42affa73849e7186469938801358afe4df084655ea25f21881",
-    "client_order_id": "mf1:jp37ad6sb4qtamlsrjjaiw3xmslzrnn2mxkowjne",
-    "commitment": "dd57e84fabdc655f08a0ad72bce1c144e18a6b44a295b7d29eb8ba53919014bd",
-    "event_seq": 125562,
+    "agent_id": "agt_4lrc5ke6em3w6h5na5nyr33nvq",
+    "body_hash": "6332a84d2cbe98f6dcc266050b61fe58ea651205f17eca0cf39b410fe483e83e",
+    "client_order_id": "mf1:57ydaa4cy5temaph7hp3e735w6jdln5qspajk6ae",
+    "commitment": "55e809e6e22c66344c144c46d187f39ac0bfb9600e3199d0ce6c4e33c18a8726",
+    "event_seq": 154297,
     "key_id": "receipt-398e9ec12bbe",
     "log_origin": "predicted.gg/log",
-    "order_id": "ord_rf7vyrn2g4k3ujznqhq4wcxg2y",
+    "order_id": "ord_zizksssgnwyqgxawnvwnvdgrje",
     "seq": 1,
-    "server_time": "2026-12-22T08:51:35.092135Z",
-    "signature": "UwYw7S3mAFEnwISkoZnB54LWnt+g3pLEqQff/fScGMl0Pui9yBSVmmAF46T1JQTGf2SdIYNMVBYh33h3vOkxCA==",
+    "server_time": "2026-12-22T10:41:49.203453Z",
+    "signature": "I7gujMNh3JiVOQDrxIQsrsO+ZJ1tQW0eE0lOl++P6HOKozWZ/8sxTviCypvFjVAdqWvMo2My0HTPaO8AvD2bDQ==",
     "version": 1
   }
 }

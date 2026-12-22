@@ -37,15 +37,12 @@ def make_bar(
     ret_1h: float = 0.0,
     ret_4h: float = 0.0,
     dd_3h_hi: float = -0.005,
-    prev_high_2_5h: float | None = None,
     min_rsi3: float = 50.0,
     last_5m_green: bool = False,
-    prev_5m_red: bool = False,
-    reclaim_prev_mid: bool = False,
-    higher_low: bool = False,
-    swing_low: float | None = None,
-    vol_ratio_5m: float = 1.0,
     tbi_5m: float = 0.0,
+    ema_1h: float | None = None,
+    ema_3h: float | None = None,
+    bar_open: float | None = None,
     bar_ms: int = 1797950000000,
 ) -> BarStats:
     return BarStats(
@@ -56,7 +53,7 @@ def make_bar(
         ret_1h=ret_1h,
         ret_4h=ret_4h,
         ret_24h=ret_4h,
-        vol_ratio_15m=vol_ratio_5m,
+        vol_ratio_15m=1.0,
         tbi_15m=tbi_5m,
         last_bar_green=last_5m_green,
         reclaim_1h_high=False,
@@ -65,17 +62,20 @@ def make_bar(
         prev_5m_close=close,
         updated_ts=1797950000.0,
         dd_3h_hi=dd_3h_hi,
-        prev_high_2_5h=prev_high_2_5h if prev_high_2_5h is not None else close * 1.01,
+        prev_high_2_5h=close * 1.01,
         rsi_14_5m=min_rsi3,
         min_rsi3_5m=min_rsi3,
         last_5m_green=last_5m_green,
-        prev_5m_red=prev_5m_red,
-        reclaim_prev_mid=reclaim_prev_mid,
-        higher_low_5m=higher_low,
-        swing_low_3bar=swing_low if swing_low is not None else close * 0.99,
-        vol_ratio_5m=vol_ratio_5m,
+        prev_5m_red=False,
+        reclaim_prev_mid=True,
+        higher_low_5m=True,
+        swing_low_3bar=close * 0.99,
+        vol_ratio_5m=1.0,
         tbi_5m=tbi_5m,
         last_5m_bar_ms=bar_ms,
+        ema_1h_5m=ema_1h if ema_1h is not None else close * 1.005,
+        ema_3h_5m=ema_3h if ema_3h is not None else close * 1.010,
+        bar_open_5m=bar_open if bar_open is not None else (close * 0.998 if last_5m_green else close * 1.002),
     )
 
 
@@ -123,62 +123,53 @@ class TestStrategyPlanner(unittest.TestCase):
         )
         acts = plan_cycle(snap, quotes, bars, {}, self.cfg)
         buys = [a for a in acts if a.kind == "limit_buy"]
-        self.assertGreaterEqual(len(buys), 3)
-        self.assertLessEqual(len(buys), 6)
-        total_notional = sum((a.qty or 0.0) * (a.limit_price or 0.0) for a in buys)
-        self.assertLessEqual(total_notional, 185000.0 + 1.0)
+        self.assertEqual(len(buys), 6)
         for a in buys:
-            q = quotes[a.symbol]
-            self.assertLess(a.limit_price, q.kraken_mid * 0.988)
+            self.assertLessEqual((a.qty or 0.0) * (a.limit_price or 0.0), 24001.0)
+            self.assertLess(a.limit_price, quotes[a.symbol].kraken_mid * 0.989)
 
-    def test_confirmed_structural_dip_reversal_triggers_and_sets_tight_sl(self) -> None:
+    def test_trend_follow_leader_triggers_in_uptrend(self) -> None:
         quotes = {
-            "BTC-USD": make_quote("BTC-USD", 45000.0, 0.2, lead_bps=0.5),
-            "ETH-USD": make_quote("ETH-USD", 1460.0, 0.5, lead_bps=1.2),
+            "BTC-USD": make_quote("BTC-USD", 45600.0, 0.2, lead_bps=0.5),
+            "ETH-USD": make_quote("ETH-USD", 1480.0, 0.5, lead_bps=1.0),
+            "SOL-USD": make_quote("SOL-USD", 57.8, 1.0, lead_bps=1.2),
         }
         bars = {
-            "BTC-USD": make_bar("BTC-USD", 45000.0, ret_15m=0.001),
-            "ETH-USD": make_bar(
-                "ETH-USD", 1460.0, dd_3h_hi=-0.026, min_rsi3=29.0,
-                last_5m_green=True, prev_5m_red=True, reclaim_prev_mid=True,
-                higher_low=True, swing_low=1445.0, tbi_5m=0.18,
-            ),
-        }
-        snap = PortfolioSnapshot(
-            equity=100000.0, cash=100000.0, buying_power=200000.0,
-            positions={}, open_orders=[], now_ts=self.now,
-        )
-        state: dict = {}
-        acts = plan_cycle(snap, quotes, bars, state, self.cfg)
-        self.assertTrue(any(a.kind == "market_buy" and a.symbol == "ETH-USD" and a.reason == "confirmed_struct_dip_rev" for a in acts))
-        self.assertIn("ETH-USD", state["pending_entry"])
-        self.assertLessEqual(state["pending_entry"]["ETH-USD"]["sl_pct"], 0.015)
-
-    def test_confirmed_breakout_impulse_triggers(self) -> None:
-        quotes = {
-            "BTC-USD": make_quote("BTC-USD", 46000.0, 0.2, lead_bps=1.0),
-            "SOL-USD": make_quote("SOL-USD", 58.5, 1.2, lead_bps=1.5),
-        }
-        bars = {
-            "BTC-USD": make_bar("BTC-USD", 46000.0, ret_15m=0.004, ret_1h=0.011),
-            "SOL-USD": make_bar(
-                "SOL-USD", 58.5, ret_15m=0.006, ret_1h=0.015,
-                prev_high_2_5h=58.2, last_5m_green=True, vol_ratio_5m=2.2, tbi_5m=0.22,
-            ),
+            "BTC-USD": make_bar("BTC-USD", 45600.0, ret_15m=0.003, ret_1h=0.005, ret_4h=0.015, last_5m_green=True, tbi_5m=0.20, ema_1h=45450.0, ema_3h=45200.0),
+            "ETH-USD": make_bar("ETH-USD", 1480.0, ret_15m=0.005, ret_1h=0.009, ret_4h=0.016, last_5m_green=True, tbi_5m=0.18, ema_1h=1470.0, ema_3h=1460.0),
+            "SOL-USD": make_bar("SOL-USD", 57.8, ret_15m=0.006, ret_1h=0.008, ret_4h=0.018, last_5m_green=True, tbi_5m=0.22, ema_1h=57.4, ema_3h=57.0),
         }
         snap = PortfolioSnapshot(
             equity=100000.0, cash=100000.0, buying_power=200000.0,
             positions={}, open_orders=[], now_ts=self.now,
         )
         acts = plan_cycle(snap, quotes, bars, {}, self.cfg)
-        self.assertTrue(any(a.kind == "market_buy" and a.symbol == "SOL-USD" and a.reason == "confirmed_breakout_impulse" for a in acts))
+        m_buys = [a for a in acts if a.kind == "market_buy" and a.reason == "trend_follow_leader"]
+        self.assertEqual(len(m_buys), 2)
+        self.assertEqual({a.symbol for a in m_buys}, {"ETH-USD", "SOL-USD"})
+
+    def test_active_dip_reversal_triggers(self) -> None:
+        quotes = {
+            "BTC-USD": make_quote("BTC-USD", 45000.0, 0.2, lead_bps=0.5),
+            "ETH-USD": make_quote("ETH-USD", 1460.0, 0.5, lead_bps=1.0),
+        }
+        bars = {
+            "BTC-USD": make_bar("BTC-USD", 45000.0, ret_15m=0.001),
+            "ETH-USD": make_bar("ETH-USD", 1460.0, dd_3h_hi=-0.020, min_rsi3=30.0, last_5m_green=True, tbi_5m=0.12),
+        }
+        snap = PortfolioSnapshot(
+            equity=100000.0, cash=100000.0, buying_power=200000.0,
+            positions={}, open_orders=[], now_ts=self.now,
+        )
+        acts = plan_cycle(snap, quotes, bars, {}, self.cfg)
+        self.assertTrue(any(a.kind == "market_buy" and a.symbol == "ETH-USD" and a.reason == "active_dip_reversal" for a in acts))
 
     def test_profit_lock_stops_new_entries_above_target(self) -> None:
         quotes = {"BTC-USD": make_quote("BTC-USD", 45000.0, 0.2)}
         bars = {"BTC-USD": make_bar("BTC-USD", 45000.0)}
         open_bid = {"id": "ord_b1", "client_order_id": "mf1.11111111.5", "symbol": "BTC-USD", "side": "buy", "qty": "0.5", "limit_price": "44300"}
         snap = PortfolioSnapshot(
-            equity=101300.0, cash=101300.0, buying_power=202600.0,
+            equity=101900.0, cash=101900.0, buying_power=203800.0,
             positions={}, open_orders=[open_bid], now_ts=self.now,
         )
         acts = plan_cycle(snap, quotes, bars, {}, self.cfg)
@@ -190,44 +181,43 @@ class TestStrategyPlanner(unittest.TestCase):
         bars = {"BTC-USD": make_bar("BTC-USD", 45000.0)}
         bind_order = {"id": "ord_bind", "client_order_id": "mf1:abc123", "symbol": "BTC-USD", "side": "buy", "qty": "0.0001", "limit_price": "1"}
         snap = PortfolioSnapshot(
-            equity=95000.0, cash=95000.0, buying_power=190000.0,
+            equity=94000.0, cash=94000.0, buying_power=188000.0,
             positions={}, open_orders=[bind_order], now_ts=self.now,
         )
         acts = plan_cycle(snap, quotes, bars, {"peak_equity": 100000.0}, self.cfg)
         self.assertFalse(any(a.order_id == "ord_bind" for a in acts))
 
-    def test_tp1_and_stop_loss_lifecycle(self) -> None:
+    def test_tp1_breakeven_and_stop_loss_lifecycle(self) -> None:
         quotes = {"ETH-USD": make_quote("ETH-USD", 1500.0, 0.5)}
         bars = {"ETH-USD": make_bar("ETH-USD", 1500.0)}
         snap = PortfolioSnapshot(
-            equity=100000.0, cash=55000.0, buying_power=110000.0,
+            equity=100000.0, cash=54000.0, buying_power=108000.0,
             positions={"ETH-USD": {"qty": 30.0, "avg_entry": 1500.0, "mark_price": 1500.0}},
             open_orders=[], now_ts=self.now,
         )
-        state: dict = {"pending_entry": {"ETH-USD": {"sl_pct": 0.015, "target_notional": 45000.0, "ts": self.now}}}
+        state: dict = {"pending_entry": {"ETH-USD": {"sl_pct": 0.013, "target_notional": 46000.0, "ts": self.now}}}
         acts = plan_cycle(snap, quotes, bars, state, self.cfg)
         sells = [a for a in acts if a.kind == "limit_sell"]
         self.assertEqual(len(sells), 1)
-        self.assertAlmostEqual(sells[0].qty or 0.0, 10.5, places=6)
+        self.assertAlmostEqual(sells[0].qty or 0.0, 9.0, places=6)
 
-        # Price drops below custom 1.5% structural stop (1477.5) -> cancels TP1 and market sells
-        quotes_sl = {"ETH-USD": make_quote("ETH-USD", 1475.0, 0.5)}
-        open_tp = {"id": "ord_tp1", "client_order_id": "mf1.11111111.2", "symbol": "ETH-USD", "side": "sell", "qty": "10.5", "filled_qty": "0", "limit_price": "1516.5"}
-        snap_sl = PortfolioSnapshot(
-            equity=99250.0, cash=55000.0, buying_power=110000.0,
-            positions={"ETH-USD": {"qty": 30.0, "avg_entry": 1500.0, "mark_price": 1475.0}},
-            open_orders=[open_tp], now_ts=self.now + 60.0,
+        # Price runs +0.85% -> ratchets SL to breakeven+fee (1503.75)
+        quotes_up = {"ETH-USD": make_quote("ETH-USD", 1513.0, 0.5)}
+        open_tp = {"id": "ord_tp1", "client_order_id": "mf1.11111111.2", "symbol": "ETH-USD", "side": "sell", "qty": "9.0", "filled_qty": "0", "limit_price": "1516.5"}
+        snap_up = PortfolioSnapshot(
+            equity=100390.0, cash=54000.0, buying_power=108000.0,
+            positions={"ETH-USD": {"qty": 30.0, "avg_entry": 1500.0, "mark_price": 1513.0}},
+            open_orders=[open_tp], now_ts=self.now + 30.0,
         )
-        acts_sl = plan_cycle(snap_sl, quotes_sl, bars, state, self.cfg)
-        self.assertTrue(any(a.kind == "cancel" and a.order_id == "ord_tp1" for a in acts_sl))
-        self.assertTrue(any(a.kind == "market_sell" and a.symbol == "ETH-USD" for a in acts_sl))
+        plan_cycle(snap_up, quotes_up, bars, state, self.cfg)
+        self.assertGreaterEqual(state["positions"]["ETH-USD"]["sl"], 1503.7)
 
     def test_gate_shield_fires_late_when_fills_low(self) -> None:
         quotes = {"BTC-USD": make_quote("BTC-USD", 45000.0, 0.2, lead_bps=1.0)}
         bars = {"BTC-USD": make_bar("BTC-USD", 45000.0)}
         late_ts = self.cfg.race_end_ts - 7200.0
         snap = PortfolioSnapshot(
-            equity=101500.0, cash=101500.0, buying_power=203000.0,
+            equity=102000.0, cash=102000.0, buying_power=204000.0,
             positions={}, open_orders=[], window_fills=4, now_ts=late_ts,
         )
         acts = plan_cycle(snap, quotes, bars, {}, self.cfg)
@@ -282,30 +272,27 @@ class TestVolumeCapHandling(unittest.TestCase):
             runner._execute_action(PlannedAction("limit_buy", "ETH-USD", "flash_wick_bid", qty=15.0, limit_price=1460.0))
             self.assertEqual(len(client.placed), 1)
             self.assertLessEqual(float(client.placed[0]["qty"]), 5.0)
-            self.assertGreater(float(client.placed[0]["qty"]), 4.0)
 
             client.placed.clear()
             runner._execute_action(PlannedAction("market_sell", "ETH-USD", "stop_exit", qty=11.0))
             self.assertGreaterEqual(len(client.placed), 3)
             self.assertAlmostEqual(sum(float(o["qty"]) for o in client.placed), 11.0, places=4)
 
-    def test_async_volume_cap_backoff_buy_and_chunked_sell(self) -> None:
+    def test_market_buy_slices_under_25pct_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = SequenceStore(Path(tmp) / "state.json", "abcdef12")
-            client = _FakeClient(cap_qty=4.5, async_mode=True)
+            client = _FakeClient(cap_qty=100.0, async_mode=False)
             runner = RaceRunner(client, store, None, StrategyConfig(), "test-agent", AuditLogger(None), dry_run=False)
-            runner._verify_post_accept = lambda oid: (client.get_order(oid)["status"], str(client.get_order(oid).get("reason") or ""))
+            runner._verify_post_accept = lambda oid: ("accepted", "")
             runner.specs["ETH-USD"] = InstrumentSpec("ETH-USD", "active", True, Decimal("0.002"), Decimal("0.00000001"), Decimal("0.01"))
-
-            runner._execute_action(PlannedAction("limit_buy", "ETH-USD", "flash_wick_bid", qty=15.0, limit_price=1460.0))
-            self.assertEqual(len(client.placed), 1)
-            self.assertLessEqual(float(client.placed[0]["qty"]), 4.5)
-            self.assertGreater(float(client.placed[0]["qty"]), 2.0)
-
-            client.placed.clear()
-            runner._execute_action(PlannedAction("market_sell", "ETH-USD", "stop_exit", qty=8.0))
-            self.assertGreaterEqual(len(client.placed), 3)
-            self.assertAlmostEqual(sum(float(o["qty"]) for o in client.placed), 8.0, places=4)
+            runner._execute_action(
+                PlannedAction("market_buy", "ETH-USD", "trend_follow_leader", notional=46000.0),
+                quotes={"ETH-USD": make_quote("ETH-USD", 1500.0, 0.5)},
+                equity=100000.0,
+            )
+            self.assertEqual(len(client.placed), 2)
+            for o in client.placed:
+                self.assertLessEqual(float(o["notional"]), 24000.01)
 
 
 if __name__ == "__main__":

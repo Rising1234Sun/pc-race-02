@@ -68,6 +68,9 @@ class BarStats:
     vol_ratio_5m: float = 1.0
     tbi_5m: float = 0.0
     last_5m_bar_ms: int = 0
+    ema_1h_5m: float = 0.0
+    ema_3h_5m: float = 0.0
+    bar_open_5m: float = 0.0
 
 
 def _http_json(url: str, timeout: float = 8.0) -> Any:
@@ -266,6 +269,8 @@ class MarketFeed:
 
         ret_15m = c5[-1] / c5[-4] - 1.0
         ret_1h = c5[-1] / c5[-13] - 1.0
+        ema_1h_5m = _ema(c5, 12)
+        ema_3h_5m = _ema(c5, 36)
 
         # Completed 15m bars for higher-timeframe context
         o15 = [float(r[1]) for r in kl15[:-1]]
@@ -313,6 +318,9 @@ class MarketFeed:
             vol_ratio_5m=vol_ratio_5m,
             tbi_5m=tbi_5m,
             last_5m_bar_ms=last_5m_ms,
+            ema_1h_5m=ema_1h_5m,
+            ema_3h_5m=ema_3h_5m,
+            bar_open_5m=o5[-1],
         )
 
     def refresh_bars_if_stale(self, max_age_sec: float = 45.0) -> dict[str, BarStats]:
