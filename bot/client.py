@@ -213,6 +213,9 @@ class PredictedClient:
         doc = self._request("GET", "/v1/orders", params=params)
         return list(doc.get("items", []))
 
+    def get_order(self, order_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/orders/{order_id}")
+
     def get_crypto_instruments(self) -> dict[str, InstrumentSpec]:
         doc = self._request("GET", "/v1/instruments", params={"asset_class": ASSET_CLASS_CRYPTO, "limit": 500})
         specs: dict[str, InstrumentSpec] = {}

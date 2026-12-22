@@ -138,15 +138,39 @@ class RaceRunner:
             return None
         return cap_qty
 
-    def _send_order_once(self, order_req: dict[str, Any], reason: str) -> bool:
+    def _verify_post_accept(self, order_id: str) -> tuple[str, str]:
+        if self.dry_run or not order_id:
+            return "accepted", ""
+        time.sleep(0.45)
+        try:
+            doc = self.client.get_order(order_id)
+            return str(doc.get("status", "accepted")), str(doc.get("reason") or "")
+        except Exception:
+            return "accepted", ""
+
+    def _send_order_once(self, order_req: dict[str, Any], reason: str, verify_async: bool = True) -> bool:
         if self.dry_run:
             self.logger.emit("dry_order", reason=reason, req=order_req)
             return True
         cid = self.store.next_client_order_id()
         req_with_id = dict(order_req, client_order_id=cid)
         resp = self.client.place_crypto_order(req_with_id)
-        oid = (resp.get("receipt") or {}).get("order_id") or (resp.get("order") or {}).get("id")
-        st = (resp.get("order") or {}).get("status", "accepted")
+        oid = str((resp.get("receipt") or {}).get("order_id") or (resp.get("order") or {}).get("id") or "")
+        st = str((resp.get("order") or {}).get("status", "accepted"))
+        if verify_async and oid and st == "accepted":
+            post_st, post_reason = self._verify_post_accept(oid)
+            if post_st == "rejected":
+                if post_reason == "volume_cap":
+                    raise OrderRefusedError("order_refused", "async volume_cap", {"reason": "volume_cap"})
+                self.logger.emit(
+                    "order_async_rejected",
+                    cid=cid,
+                    order_id=oid,
+                    symbol=order_req["symbol"],
+                    reason=post_reason,
+                )
+                return False
+            st = post_st
         self.logger.emit(
             "order_ok",
             cid=cid,
@@ -166,15 +190,15 @@ class RaceRunner:
         if act.qty is None or act.qty <= 0:
             return
         remaining = act.qty
-        max_chunks = 6
-        for _ in range(max_chunks):
-            if remaining <= 0:
-                break
+        attempts = 0
+        while remaining > 0 and attempts < 10:
+            attempts += 1
             cap = self._cached_vol_cap(act.symbol)
             chunk = min(remaining, cap * 0.94) if cap is not None else remaining
             q_str = quantize_qty(chunk, spec)
             if not q_str:
                 break
+            chunk_num = float(q_str)
             order_req: dict[str, Any] = {
                 "symbol": act.symbol,
                 "asset_class": ASSET_CLASS_CRYPTO,
@@ -191,28 +215,21 @@ class RaceRunner:
                     return
                 order_req["limit_price"] = p_str
             try:
-                self._send_order_once(order_req, act.reason)
-                remaining -= float(q_str)
-                if remaining > float(spec.min_qty) and not self.dry_run:
-                    time.sleep(0.35)
+                ok = self._send_order_once(order_req, act.reason)
+                if ok:
+                    remaining -= chunk_num
+                    if remaining > float(spec.min_qty) and not self.dry_run:
+                        time.sleep(0.30)
+                else:
+                    return
             except OrderRefusedError as exc:
-                if exc.reason == "volume_cap" and exc.max_qty is not None:
-                    self.vol_cap_cache[act.symbol] = (exc.max_qty, time.time() + 90.0)
-                    retry_qty = min(remaining, exc.max_qty * 0.92)
-                    q_retry = quantize_qty(retry_qty, spec)
-                    if not q_retry:
-                        self.logger.emit("sell_cap_too_small", symbol=act.symbol, max_qty=exc.max_qty)
+                if exc.reason == "volume_cap":
+                    new_cap = exc.max_qty * 0.92 if exc.max_qty is not None else chunk_num * 0.45
+                    self.vol_cap_cache[act.symbol] = (new_cap, time.time() + 120.0)
+                    if new_cap < float(spec.min_qty):
+                        self.logger.emit("sell_cap_too_small", symbol=act.symbol, cap_qty=new_cap)
                         return
-                    order_req["qty"] = q_retry
-                    try:
-                        self._send_order_once(order_req, f"{act.reason}_capped")
-                        remaining -= float(q_retry)
-                        if remaining > float(spec.min_qty) and not self.dry_run:
-                            time.sleep(0.35)
-                        continue
-                    except Exception as exc2:
-                        self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc2))
-                        return
+                    continue
                 self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc))
                 return
             except Exception as exc:
@@ -244,81 +261,74 @@ class RaceRunner:
 
         min_buy_notional = 20.0 if act.reason == "min_fills_gate_shield" else 800.0
         est_px = act.limit_price or (quotes[act.symbol].kraken_mid if quotes and act.symbol in quotes else 0.0)
-        cap = self._cached_vol_cap(act.symbol)
+        if est_px <= 0:
+            return
 
         if act.kind == "limit_buy":
             if act.qty is None or act.limit_price is None:
                 return
-            qty_use = min(act.qty, cap * 0.92) if cap is not None else act.qty
-            if qty_use * act.limit_price < min_buy_notional:
-                return
-            q_str = quantize_qty(qty_use, spec)
-            p_str = quantize_price(act.limit_price, spec, round_down=True)
-            if not q_str or not p_str:
-                return
-            order_req: dict[str, Any] = {
-                "symbol": act.symbol,
-                "asset_class": ASSET_CLASS_CRYPTO,
-                "side": "buy",
-                "type": "limit",
-                "qty": q_str,
-                "limit_price": p_str,
-                "time_in_force": "gtc",
-            }
+            target_qty = act.qty
         elif act.kind == "market_buy":
             if act.notional is None or act.notional < 5.0:
                 return
-            notional_use = act.notional
-            if cap is not None and est_px > 0:
-                notional_use = min(notional_use, cap * 0.92 * est_px)
-            if notional_use < min_buy_notional:
-                return
-            order_req = {
-                "symbol": act.symbol,
-                "asset_class": ASSET_CLASS_CRYPTO,
-                "side": "buy",
-                "type": "market",
-                "notional": f"{notional_use:.2f}",
-                "time_in_force": "gtc",
-            }
+            target_qty = act.notional / est_px
         else:
             return
 
-        try:
-            self._send_order_once(order_req, act.reason)
-        except OrderRefusedError as exc:
-            if exc.reason == "volume_cap" and exc.max_qty is not None:
-                self.vol_cap_cache[act.symbol] = (exc.max_qty, time.time() + 180.0)
-                if act.kind == "limit_buy" and act.limit_price is not None:
-                    retry_qty = min(act.qty or exc.max_qty, exc.max_qty * 0.92)
-                    if retry_qty * act.limit_price < min_buy_notional:
-                        self.logger.emit(
-                            "skip_thin_vol_cap",
-                            symbol=act.symbol,
-                            max_qty=exc.max_qty,
-                            max_usd=round(exc.max_qty * act.limit_price, 2),
-                        )
-                        return
-                    q_retry = quantize_qty(retry_qty, spec)
-                    if not q_retry:
-                        return
-                    order_req["qty"] = q_retry
-                elif act.kind == "market_buy" and est_px > 0:
-                    retry_notional = min(act.notional or 0.0, exc.max_qty * 0.92 * est_px)
-                    if retry_notional < min_buy_notional:
-                        self.logger.emit("skip_thin_vol_cap", symbol=act.symbol, max_qty=exc.max_qty)
-                        return
-                    order_req["notional"] = f"{retry_notional:.2f}"
-                else:
-                    return
-                try:
-                    self._send_order_once(order_req, f"{act.reason}_volcap")
-                except Exception as exc2:
-                    self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc2))
+        for attempt in range(4):
+            cap = self._cached_vol_cap(act.symbol)
+            qty_use = min(target_qty, cap * 0.94) if cap is not None else target_qty
+            if qty_use * est_px < min_buy_notional:
+                if attempt > 0:
+                    self.logger.emit(
+                        "skip_thin_vol_cap",
+                        symbol=act.symbol,
+                        cap_qty=round(qty_use, 8),
+                        cap_usd=round(qty_use * est_px, 2),
+                    )
                 return
-            self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc))
-        except Exception as exc:
-            self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc))
+
+            if act.kind == "limit_buy":
+                q_str = quantize_qty(qty_use, spec)
+                p_str = quantize_price(act.limit_price, spec, round_down=True)  # type: ignore[arg-type]
+                if not q_str or not p_str:
+                    return
+                order_req: dict[str, Any] = {
+                    "symbol": act.symbol,
+                    "asset_class": ASSET_CLASS_CRYPTO,
+                    "side": "buy",
+                    "type": "limit",
+                    "qty": q_str,
+                    "limit_price": p_str,
+                    "time_in_force": "gtc",
+                }
+                sent_qty = float(q_str)
+            else:
+                notional_use = qty_use * est_px
+                order_req = {
+                    "symbol": act.symbol,
+                    "asset_class": ASSET_CLASS_CRYPTO,
+                    "side": "buy",
+                    "type": "market",
+                    "notional": f"{notional_use:.2f}",
+                    "time_in_force": "gtc",
+                }
+                sent_qty = qty_use
+
+            try:
+                tag = act.reason if attempt == 0 else f"{act.reason}_volcap"
+                self._send_order_once(order_req, tag)
+                return
+            except OrderRefusedError as exc:
+                if exc.reason == "volume_cap":
+                    new_cap = exc.max_qty * 0.92 if exc.max_qty is not None else sent_qty * 0.45
+                    self.vol_cap_cache[act.symbol] = (new_cap, time.time() + 300.0)
+                    continue
+                self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc))
+                return
+            except Exception as exc:
+                self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc))
+                return
 
     def step(self) -> None:
         snap = self._build_snapshot()

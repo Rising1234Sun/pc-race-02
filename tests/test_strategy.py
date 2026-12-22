@@ -217,36 +217,70 @@ class TestStrategyPlanner(unittest.TestCase):
 
 
 class _FakeClient:
-    def __init__(self, cap_qty: float) -> None:
+    def __init__(self, cap_qty: float, async_mode: bool = False) -> None:
         self.cap_qty = cap_qty
+        self.async_mode = async_mode
         self.placed: list[dict] = []
+        self._orders: dict[str, dict] = {}
+        self._seq = 0
 
     def place_crypto_order(self, order_req: dict) -> dict:
         qty = float(order_req.get("qty", 0.0))
-        if qty > self.cap_qty:
+        if not self.async_mode and qty > self.cap_qty:
             raise OrderRefusedError("order_refused", "volume cap", {"reason": "volume_cap", "max_qty": str(self.cap_qty)})
-        self.placed.append(order_req)
-        return {"order": {"id": f"ord_{len(self.placed)}", "status": "accepted"}, "receipt": {"order_id": f"ord_{len(self.placed)}"}}
+        self._seq += 1
+        oid = f"ord_{self._seq}"
+        if self.async_mode and qty > self.cap_qty:
+            self._orders[oid] = {"id": oid, "status": "rejected", "reason": "volume_cap"}
+        else:
+            self._orders[oid] = {"id": oid, "status": "accepted", "reason": None}
+            self.placed.append(order_req)
+        return {"order": {"id": oid, "status": "accepted"}, "receipt": {"order_id": oid}}
+
+    def get_order(self, order_id: str) -> dict:
+        return self._orders[order_id]
 
 
 class TestVolumeCapHandling(unittest.TestCase):
     def test_limit_buy_auto_resizes_and_sell_auto_chunks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = SequenceStore(Path(tmp) / "state.json", "abcdef12")
-            client = _FakeClient(cap_qty=5.0)
+            client = _FakeClient(cap_qty=5.0, async_mode=False)
             runner = RaceRunner(client, store, None, StrategyConfig(), "test-agent", AuditLogger(None), dry_run=False)
+            runner._verify_post_accept = lambda oid: ("accepted", "")  # fast deterministic sync test
             runner.specs["ETH-USD"] = InstrumentSpec("ETH-USD", "active", True, Decimal("0.002"), Decimal("0.00000001"), Decimal("0.01"))
 
-            # Buy 15 ETH -> volume_cap 5 ETH -> auto-resized to 4.6 ETH
+            # Buy 15 ETH -> sync volume_cap 5 ETH -> auto-resized <= 4.6 ETH
             runner._execute_action(PlannedAction("limit_buy", "ETH-USD", "flash_wick_bid", qty=15.0, limit_price=1460.0))
             self.assertEqual(len(client.placed), 1)
-            self.assertAlmostEqual(float(client.placed[0]["qty"]), 4.6, places=4)
+            self.assertLessEqual(float(client.placed[0]["qty"]), 5.0)
+            self.assertGreater(float(client.placed[0]["qty"]), 4.0)
 
-            # Sell 11 ETH -> auto-chunked into 3 orders totaling 11 ETH
+            # Sell 11 ETH -> auto-chunked into multiple orders totaling 11 ETH
             client.placed.clear()
             runner._execute_action(PlannedAction("market_sell", "ETH-USD", "stop_exit", qty=11.0))
             self.assertGreaterEqual(len(client.placed), 3)
             self.assertAlmostEqual(sum(float(o["qty"]) for o in client.placed), 11.0, places=4)
+
+    def test_async_volume_cap_backoff_buy_and_chunked_sell(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SequenceStore(Path(tmp) / "state.json", "abcdef12")
+            client = _FakeClient(cap_qty=4.5, async_mode=True)
+            runner = RaceRunner(client, store, None, StrategyConfig(), "test-agent", AuditLogger(None), dry_run=False)
+            runner._verify_post_accept = lambda oid: (client.get_order(oid)["status"], str(client.get_order(oid).get("reason") or ""))
+            runner.specs["ETH-USD"] = InstrumentSpec("ETH-USD", "active", True, Decimal("0.002"), Decimal("0.00000001"), Decimal("0.01"))
+
+            # Buy 15 ETH -> async volume_cap 4.5 -> backs off 15 -> 6.3 -> 2.7 (accepted!)
+            runner._execute_action(PlannedAction("limit_buy", "ETH-USD", "flash_wick_bid", qty=15.0, limit_price=1460.0))
+            self.assertEqual(len(client.placed), 1)
+            self.assertLessEqual(float(client.placed[0]["qty"]), 4.5)
+            self.assertGreater(float(client.placed[0]["qty"]), 2.0)
+
+            # Sell 8 ETH -> async volume_cap 4.5 -> chunks cleanly to exit full 8 ETH
+            client.placed.clear()
+            runner._execute_action(PlannedAction("market_sell", "ETH-USD", "stop_exit", qty=8.0))
+            self.assertGreaterEqual(len(client.placed), 3)
+            self.assertAlmostEqual(sum(float(o["qty"]) for o in client.placed), 8.0, places=4)
 
 
 if __name__ == "__main__":

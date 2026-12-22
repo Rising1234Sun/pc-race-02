@@ -410,17 +410,19 @@ def plan_cycle(
                     actions.append(PlannedAction("cancel", sym, "at_capacity_clear_bids", order_id=str(o["id"])))
         return actions
 
-    # Rank eligible symbols for resting Tier-1 flash-wick bids (tight spread + active volatility)
+    # Rank eligible symbols for resting Tier-1 flash-wick bids (with spread hysteresis to prevent churn)
     eligible: list[tuple[float, str, float]] = []
     for sym, q in quotes.items():
         if sym in active_syms or now < float(cooldowns.get(sym, 0.0)):
             continue
-        if q.spread_bps > cfg.max_entry_spread_bps:
+        spread_limit = cfg.max_entry_spread_bps * (1.5 if sym in open_buys else 1.0)
+        if q.spread_bps > spread_limit:
             continue
         st = bars.get(sym)
         atr_pct = st.atr_5m_pct if st is not None else 0.0035
         prio = (1.0 if sym in ("BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD") else 0.75)
-        score = prio + min(atr_pct * 100.0, 1.2) - q.spread_bps * 0.04
+        hold_bonus = 0.08 if sym in open_buys else 0.0
+        score = prio + hold_bonus + min(atr_pct * 100.0, 1.2) - q.spread_bps * 0.04
         if q.funding_bps < -0.5:
             score += 0.15
         drop = compute_wick_drop(st, q, cfg)
