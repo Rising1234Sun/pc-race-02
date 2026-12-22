@@ -33,7 +33,7 @@ class StrategyConfig:
     reclaim_sym_frac: float = 0.24
     max_gross_frac: float = 1.05
     max_positions: int = 4
-    max_resting_bids: int = 7
+    max_resting_bids: int = 10
     max_resting_notional_frac: float = 1.72
     buying_power_reserve_usd: float = 20000.0
     # Correlated shock cap & drawdown / profit-lock shields

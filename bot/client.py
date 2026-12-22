@@ -19,6 +19,31 @@ COMMIT8_RE = re.compile(r"^[0-9a-f]{8}$")
 TAGGED_ID_RE = re.compile(r"^mf1\.([0-9a-f]{8})\.([0-9]+)$")
 
 
+class OrderRefusedError(RuntimeError):
+    """Structured venue refusal (e.g. HTTP 422 volume_cap) carrying details."""
+
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+    @property
+    def reason(self) -> str:
+        return str(self.details.get("reason", ""))
+
+    @property
+    def max_qty(self) -> float | None:
+        raw = self.details.get("max_qty")
+        if raw is None:
+            return None
+        try:
+            val = float(raw)
+            return val if val > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+
 @dataclass(frozen=True)
 class InstrumentSpec:
     symbol: str
@@ -148,6 +173,17 @@ class PredictedClient:
                     return json.loads(text) if text else {}
             except HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")
+                if exc.code == 422:
+                    try:
+                        err_doc = json.loads(body)
+                        if isinstance(err_doc, dict) and err_doc.get("code") == "order_refused":
+                            raise OrderRefusedError(
+                                str(err_doc.get("code", "order_refused")),
+                                str(err_doc.get("message", body[:300])),
+                                err_doc.get("details") if isinstance(err_doc.get("details"), dict) else {},
+                            ) from exc
+                    except (json.JSONDecodeError, ValueError):
+                        pass
                 if exc.code == 429 and attempt + 1 < retries:
                     retry_after = float(exc.headers.get("Retry-After", "2") or "2")
                     time.sleep(min(30.0, max(1.0, retry_after)))
