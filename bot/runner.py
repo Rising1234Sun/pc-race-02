@@ -322,7 +322,8 @@ class RaceRunner:
             except OrderRefusedError as exc:
                 if exc.reason == "volume_cap":
                     new_cap = exc.max_qty * 0.92 if exc.max_qty is not None else sent_qty * 0.45
-                    self.vol_cap_cache[act.symbol] = (new_cap, time.time() + 300.0)
+                    ttl = 65.0 if act.kind == "market_buy" else 300.0
+                    self.vol_cap_cache[act.symbol] = (new_cap, time.time() + ttl)
                     continue
                 self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc))
                 return

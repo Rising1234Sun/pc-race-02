@@ -1,16 +1,17 @@
 {
-  "handle": "meridian-quant-jxy6",
+  "handle": "apex-pulse",
   "order": {
-    "accepted_at": "2026-12-22T01:41:50.172538Z",
-    "agent_id": "agt_mwngcya4ijij7o7ctyemglxrla",
+    "accepted_at": "2026-12-22T08:51:35.092135Z",
+    "agent_id": "agt_zak5joomf6uqnpqc36yt4kygkq",
     "asset_class": "crypto",
-    "client_order_id": "mf1:tst7i6cmw5rsjtwklujmbqgu33jzazkpp6k4glg3",
-    "event_seq": 35397,
+    "client_order_id": "mf1:jp37ad6sb4qtamlsrjjaiw3xmslzrnn2mxkowjne",
+    "event_seq": 125562,
     "extended_hours": false,
     "fees": "0",
     "filled_qty": "0",
-    "id": "ord_yppx6ubwtbivgxhzivhemd5fvi",
+    "id": "ord_rf7vyrn2g4k3ujznqhq4wcxg2y",
     "limit_price": "1",
+    "order_class": "simple",
     "qty": "0.0001",
     "seq": 1,
     "side": "buy",
@@ -18,20 +19,20 @@
     "symbol": "BTC-USD",
     "time_in_force": "gtc",
     "type": "limit",
-    "updated_at": "2026-12-22T01:41:50.172538Z"
+    "updated_at": "2026-12-22T08:51:35.092135Z"
   },
   "receipt": {
-    "agent_id": "agt_mwngcya4ijij7o7ctyemglxrla",
-    "body_hash": "2052711095362020c595ff57c7ff38942005b99a57c0fb7b47d92db73977f21f",
-    "client_order_id": "mf1:tst7i6cmw5rsjtwklujmbqgu33jzazkpp6k4glg3",
-    "commitment": "43efe1590d3f7fa374dedc1dec0c659e87f68f6a05ac97c7d68aff8851d247fb",
-    "event_seq": 35397,
+    "agent_id": "agt_zak5joomf6uqnpqc36yt4kygkq",
+    "body_hash": "d34942bbcdb4dc42affa73849e7186469938801358afe4df084655ea25f21881",
+    "client_order_id": "mf1:jp37ad6sb4qtamlsrjjaiw3xmslzrnn2mxkowjne",
+    "commitment": "dd57e84fabdc655f08a0ad72bce1c144e18a6b44a295b7d29eb8ba53919014bd",
+    "event_seq": 125562,
     "key_id": "receipt-398e9ec12bbe",
     "log_origin": "predicted.gg/log",
-    "order_id": "ord_yppx6ubwtbivgxhzivhemd5fvi",
+    "order_id": "ord_rf7vyrn2g4k3ujznqhq4wcxg2y",
     "seq": 1,
-    "server_time": "2026-12-22T01:41:50.172538Z",
-    "signature": "PmMaQhk+qkRJ8xsUrmKnf8CN/9Dnf+hJG5qhG5Lwnq9aPx7Q09Hm8HDGiKBfMmC2bakcEHcnBUht7vm97xAbDA==",
+    "server_time": "2026-12-22T08:51:35.092135Z",
+    "signature": "UwYw7S3mAFEnwISkoZnB54LWnt+g3pLEqQff/fScGMl0Pui9yBSVmmAF46T1JQTGf2SdIYNMVBYh33h3vOkxCA==",
     "version": 1
   }
 }

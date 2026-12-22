@@ -11,19 +11,14 @@ from typing import Any
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+# 6 deepest-liquidity spot majors on Kraken/Binance for reliable volume_cap execution
 UNIVERSE_CONFIG: list[tuple[str, str, str, str | None]] = [
     ("BTC-USD", "XXBTZUSD", "BTCUSDT", "BTC-USD"),
     ("ETH-USD", "XETHZUSD", "ETHUSDT", "ETH-USD"),
     ("SOL-USD", "SOLUSD", "SOLUSDT", "SOL-USD"),
     ("XRP-USD", "XXRPZUSD", "XRPUSDT", "XRP-USD"),
-    ("XLM-USD", "XXLMZUSD", "XLMUSDT", "XLM-USD"),
     ("LTC-USD", "XLTCZUSD", "LTCUSDT", "LTC-USD"),
-    ("SUI-USD", "SUIUSD", "SUIUSDT", "SUI-USD"),
-    ("LINK-USD", "LINKUSD", "LINKUSDT", "LINK-USD"),
-    ("AVAX-USD", "AVAXUSD", "AVAXUSDT", "AVAX-USD"),
-    ("AAVE-USD", "AAVEUSD", "AAVEUSDT", "AAVE-USD"),
     ("DOGE-USD", "XDGUSD", "DOGEUSDT", "DOGE-USD"),
-    ("NEAR-USD", "NEARUSD", "NEARUSDT", "NEAR-USD"),
 ]
 
 
@@ -60,22 +55,51 @@ class BarStats:
     above_ema24h: bool
     prev_5m_close: float
     updated_ts: float
+    # 5m closed-bar tactical reversal & breakout features
+    dd_3h_hi: float = 0.0
+    prev_high_2_5h: float = 0.0
+    rsi_14_5m: float = 50.0
+    min_rsi3_5m: float = 50.0
+    last_5m_green: bool = False
+    prev_5m_red: bool = False
+    reclaim_prev_mid: bool = False
+    higher_low_5m: bool = False
+    swing_low_3bar: float = 0.0
+    vol_ratio_5m: float = 1.0
+    tbi_5m: float = 0.0
+    last_5m_bar_ms: int = 0
 
 
 def _http_json(url: str, timeout: float = 8.0) -> Any:
-    req = Request(url, headers={"User-Agent": "pc-race-02/1.0", "Accept": "application/json"})
-    with urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    urls = [url]
+    if url.startswith("https://api.binance.com/"):
+        urls.append(url.replace("https://api.binance.com/", "https://data-api.binance.vision/", 1))
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        for target in urls:
+            try:
+                req = Request(target, headers={"User-Agent": "pc-race-02/1.0", "Accept": "application/json"})
+                with urlopen(req, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                last_exc = exc
+        time.sleep(0.35)
+    raise last_exc if last_exc is not None else RuntimeError(f"request failed: {url}")
+
+
+def _ema_series(xs: list[float], span: int) -> list[float]:
+    if not xs:
+        return []
+    alpha = 2.0 / (span + 1.0)
+    out = [xs[0]]
+    for x in xs[1:]:
+        out.append(alpha * x + (1.0 - alpha) * out[-1])
+    return out
 
 
 def _ema(xs: list[float], span: int) -> float:
-    if not xs:
-        return 0.0
-    alpha = 2.0 / (span + 1.0)
-    val = xs[0]
-    for x in xs[1:]:
-        val = alpha * x + (1.0 - alpha) * val
-    return val
+    s = _ema_series(xs, span)
+    return s[-1] if s else 0.0
 
 
 class MarketFeed:
@@ -205,20 +229,52 @@ class MarketFeed:
     def _fetch_symbol_bars(self, sym: str, bsym: str) -> BarStats | None:
         kl5 = _http_json(f"https://api.binance.com/api/v3/klines?symbol={bsym}&interval=5m&limit=64", timeout=8.0)
         kl15 = _http_json(f"https://api.binance.com/api/v3/klines?symbol={bsym}&interval=15m&limit=104", timeout=8.0)
-        if len(kl5) < 30 or len(kl15) < 98:
+        if len(kl5) < 42 or len(kl15) < 98:
             return None
 
-        # Use completed bars (exclude the still-forming final bar for closed-bar indicators)
-        c5 = [float(r[4]) for r in kl5[:-1]]
-        h5 = [float(r[2]) for r in kl5[:-1]]
-        l5 = [float(r[3]) for r in kl5[:-1]]
+        # Completed 5m bars (exclude the still-forming final candle)
+        bars5 = kl5[:-1]
+        o5 = [float(r[1]) for r in bars5]
+        h5 = [float(r[2]) for r in bars5]
+        l5 = [float(r[3]) for r in bars5]
+        c5 = [float(r[4]) for r in bars5]
+        qv5 = [float(r[7]) for r in bars5]
+        tb5 = [float(r[10]) for r in bars5]
+        last_5m_ms = int(bars5[-1][0])
+
         trs5 = [h5[0] - l5[0]] + [
             max(h5[i] - l5[i], abs(h5[i] - c5[i - 1]), abs(l5[i] - c5[i - 1]))
             for i in range(1, len(c5))
         ]
-        atr5 = _ema(trs5, 24)
+        atr5 = _ema(trs5, 20)
         atr_5m_pct = atr5 / c5[-1] if c5[-1] > 0 else 0.004
 
+        # 5m RSI(14) series
+        gains5 = [0.0] + [max(0.0, c5[i] - c5[i - 1]) for i in range(1, len(c5))]
+        losses5 = [0.0] + [max(0.0, c5[i - 1] - c5[i]) for i in range(1, len(c5))]
+        ag5 = _ema_series(gains5, 14)
+        al5 = _ema_series(losses5, 14)
+        rsi5 = [100.0 - 100.0 / (1.0 + ag5[i] / max(al5[i], 1e-12)) for i in range(len(c5))]
+
+        vavg5 = _ema(qv5, 20)
+        vol_ratio_5m = qv5[-1] / max(vavg5, 1e-9)
+        q2 = sum(qv5[-2:])
+        b2 = sum(tb5[-2:])
+        tbi_5m = (2.0 * b2 / q2 - 1.0) if q2 > 0 else 0.0
+
+        hi_3h = max(h5[-36:])
+        dd_3h_hi = (c5[-1] / hi_3h - 1.0) if hi_3h > 0 else 0.0
+        prev_high_2_5h = max(h5[-31:-1])
+        last_5m_green = c5[-1] > o5[-1] and c5[-1] > c5[-2]
+        prev_5m_red = c5[-2] < o5[-2]
+        reclaim_prev_mid = c5[-1] > 0.5 * (o5[-2] + c5[-2])
+        higher_low_5m = l5[-1] >= l5[-2] * 0.9985
+        swing_low_3bar = min(l5[-3:])
+
+        ret_15m = c5[-1] / c5[-4] - 1.0
+        ret_1h = c5[-1] / c5[-13] - 1.0
+
+        # Completed 15m bars for higher-timeframe context
         o15 = [float(r[1]) for r in kl15[:-1]]
         h15 = [float(r[2]) for r in kl15[:-1]]
         c15 = [float(r[4]) for r in kl15[:-1]]
@@ -226,11 +282,8 @@ class MarketFeed:
         tb15 = [float(r[10]) for r in kl15[:-1]]
 
         last_c = c15[-1]
-        ret_15m = last_c / c15[-2] - 1.0
-        ret_1h = last_c / c15[-5] - 1.0
         ret_4h = last_c / c15[-17] - 1.0
         ret_24h = last_c / c15[-97] - 1.0
-
         avg_qv = sum(qv15[-33:-1]) / 32.0
         vol_ratio = max(qv15[-1], qv15[-2]) / avg_qv if avg_qv > 0 else 1.0
         tbi = (2.0 * tb15[-1] / qv15[-1] - 1.0) if qv15[-1] > 0 else 0.0
@@ -255,13 +308,25 @@ class MarketFeed:
             above_ema24h=last_c > ema24h,
             prev_5m_close=c5[-1],
             updated_ts=time.time(),
+            dd_3h_hi=dd_3h_hi,
+            prev_high_2_5h=prev_high_2_5h,
+            rsi_14_5m=rsi5[-1],
+            min_rsi3_5m=min(rsi5[-3:]),
+            last_5m_green=last_5m_green,
+            prev_5m_red=prev_5m_red,
+            reclaim_prev_mid=reclaim_prev_mid,
+            higher_low_5m=higher_low_5m,
+            swing_low_3bar=swing_low_3bar,
+            vol_ratio_5m=vol_ratio_5m,
+            tbi_5m=tbi_5m,
+            last_5m_bar_ms=last_5m_ms,
         )
 
-    def refresh_bars_if_stale(self, max_age_sec: float = 90.0) -> dict[str, BarStats]:
+    def refresh_bars_if_stale(self, max_age_sec: float = 45.0) -> dict[str, BarStats]:
         now = time.time()
-        if now - self.bars_ts < max_age_sec and len(self.bar_cache) >= len(self.universe) // 2:
+        if now - self.bars_ts < max_age_sec and len(self.bar_cache) >= len(self.universe):
             return self.bar_cache
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             futures = {pool.submit(self._fetch_symbol_bars, sym, bsym): sym for sym, _, bsym, _ in self.universe}
             for fut, sym in futures.items():
                 try:
@@ -270,5 +335,6 @@ class MarketFeed:
                         self.bar_cache[sym] = stats
                 except Exception:
                     pass
-        self.bars_ts = now
+        if self.bar_cache:
+            self.bars_ts = now
         return self.bar_cache
