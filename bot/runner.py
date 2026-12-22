@@ -191,7 +191,8 @@ class RaceRunner:
             return
         remaining = act.qty
         attempts = 0
-        while remaining > 0 and attempts < 10:
+        max_attempts = 3 if act.kind == "limit_sell" else 12
+        while remaining > 0 and attempts < max_attempts:
             attempts += 1
             cap = self._cached_vol_cap(act.symbol)
             chunk = min(remaining, cap * 0.94) if cap is not None else remaining

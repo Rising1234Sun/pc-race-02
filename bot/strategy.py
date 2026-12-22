@@ -11,17 +11,17 @@ from .feeds import BarStats, QuoteSnap
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    # Engine A: Active Uptrend Leader Riding (T2 validated: 100% 12h activity, +1.02% live)
-    trend_btc_1h_min: float = 0.0025
-    trend_btc_4h_min: float = 0.0040
+    # Engine A: Active Uptrend Leader Riding (v8 Big-3 priority + time-adaptive sprint)
+    trend_btc_1h_min: float = 0.0020
+    trend_btc_4h_min: float = 0.0035
     trend_btc_15m_min: float = -0.0010
-    trend_sym_1h_min: float = 0.0030
-    trend_sym_15m_max: float = 0.0140
-    trend_tbi_min: float = 0.06
-    # Engine B: Active Oversold Dip Reversal (3-rule clean trigger)
-    dip_dd_3h_min: float = 0.0160
-    dip_rsi_max: float = 34.0
-    dip_tbi_min: float = 0.06
+    trend_sym_1h_min: float = 0.0025
+    trend_sym_15m_max: float = 0.0150
+    trend_tbi_min: float = 0.05
+    # Engine B: Active Oversold Dip Reversal
+    dip_dd_3h_min: float = 0.0150
+    dip_rsi_max: float = 35.0
+    dip_tbi_min: float = 0.05
     dip_btc_min_15m: float = -0.0035
     # Engine C: Passive Flash-Wick Resting Bids on idle capacity
     min_wick_drop: float = 0.0125
@@ -30,32 +30,34 @@ class StrategyConfig:
     # Exit parameters: tight stop, fast breakeven lock, TP1 maker + UNCAPPED trailing runner
     stop_loss_pct: float = 0.0130
     wick_stop_loss_pct: float = 0.0220
-    breakeven_arm_pct: float = 0.0080
+    breakeven_arm_pct: float = 0.0075
     breakeven_floor_pct: float = 0.0025
     tp1_pct: float = 0.0110
     tp1_share: float = 0.30
-    trail_arm_pct: float = 0.0110
-    trail_dist_pct: float = 0.0080
+    trail_arm_pct: float = 0.0100
+    trail_dist_pct: float = 0.0075
     max_hold_sec: float = 6.0 * 3600.0
-    # Sizing & portfolio limits (respects 25% per-order equity cap via 24% slices in runner)
+    # Sizing & portfolio limits (4 slots + Big-3 liquidity priority prevents volume-capped alts starving cash!)
     base_sym_frac: float = 0.24
     max_sym_frac: float = 0.24
     max_single_order_frac: float = 0.24
     active_sym_frac: float = 0.46
     max_gross_frac: float = 0.96
-    max_positions: int = 2
+    max_positions: int = 4
     max_resting_bids: int = 6
     max_resting_notional_frac: float = 1.60
     buying_power_reserve_usd: float = 15000.0
-    # Risk, cooldown & profit-lock shields
-    max_shock_fills: int = 3
+    # Risk, cooldown, urgency & profit-lock shields
+    max_shock_fills: int = 4
     shock_window_sec: float = 600.0
     shock_pause_sec: float = 1200.0
-    symbol_cooldown_sec: float = 1500.0
-    dd_half_size: float = 0.022
-    dd_flatten: float = 0.045
-    profit_lock_tight_pct: float = 0.0120
+    symbol_cooldown_sec: float = 1200.0
+    dd_half_size: float = 0.024
+    dd_flatten: float = 0.048
+    profit_lock_tight_pct: float = 0.0090
     profit_lock_stop_new_pct: float = 0.0180
+    urgent_window_sec: float = 4.0 * 3600.0
+    urgent_profit_floor: float = 0.0045
     # Resting bid maintenance
     bid_reprice_up_pct: float = 0.0045
     bid_reprice_down_pct: float = 0.0070
@@ -350,19 +352,27 @@ def plan_cycle(
                     avail_gross -= add_n
 
     # 8. Engine A (Active Uptrend Leader Riding) & Engine B (Active Dip Reversal)
+    # Time-aware urgency boost in final 4h if still behind Top-3 target (< +0.45%)
+    urgent = (time_to_end <= cfg.urgent_window_sec) and (profit_pct < cfg.urgent_profit_floor)
+    tr_btc_1h = cfg.trend_btc_1h_min * (0.50 if urgent else 1.0)
+    tr_btc_4h = cfg.trend_btc_4h_min * (0.50 if urgent else 1.0)
+    tr_sym_1h = cfg.trend_sym_1h_min * (0.50 if urgent else 1.0)
+    dip_dd_min = cfg.dip_dd_3h_min * (0.72 if urgent else 1.0)
+    big3 = ("BTC-USD", "ETH-USD", "SOL-USD")
+
     btc_bar = bars.get("BTC-USD")
     if (
         len(real_positions) < cfg.max_positions
-        and avail_gross >= snap.equity * 0.08
+        and avail_gross >= snap.equity * 0.06
         and dd < cfg.dd_half_size
         and btc_bar is not None
     ):
-        # Engine A: Uptrend leader riding (live momentum regime)
+        # Engine A: Uptrend leader riding (Big-3 deep liquidity prioritized so 95% capital deploys cleanly!)
         if (
             btc_bar.ema_1h_5m > 0
             and btc_bar.prev_5m_close > btc_bar.ema_1h_5m
-            and btc_bar.ret_1h >= cfg.trend_btc_1h_min
-            and btc_bar.ret_4h >= cfg.trend_btc_4h_min
+            and btc_bar.ret_1h >= tr_btc_1h
+            and btc_bar.ret_4h >= tr_btc_4h
             and btc_bar.ret_15m > cfg.trend_btc_15m_min
         ):
             trend_cands: list[tuple[float, str]] = []
@@ -380,12 +390,13 @@ def plan_cycle(
                     and st.ema_3h_5m > 0
                     and st.prev_5m_close > st.ema_1h_5m
                     and st.ema_1h_5m > st.ema_3h_5m
-                    and st.ret_1h >= cfg.trend_sym_1h_min
+                    and st.ret_1h >= tr_sym_1h
                     and st.ret_15m <= cfg.trend_sym_15m_max
                     and st.tbi_5m >= cfg.trend_tbi_min
                     and green_body
                 ):
-                    score = st.ret_1h + st.tbi_5m * 0.01 + max(0.0, q.lead_bps) * 0.0004
+                    liq_bonus = 0.012 if sym in big3 else 0.0
+                    score = liq_bonus + st.ret_1h + st.tbi_5m * 0.01 + max(0.0, q.lead_bps) * 0.0004
                     trend_cands.append((score, sym))
             trend_cands.sort(reverse=True)
             for _, best_sym in trend_cands[: max(0, cfg.max_positions - len(real_positions))]:
@@ -394,7 +405,7 @@ def plan_cycle(
                     avail_gross,
                     snap.cash * 0.94,
                 )
-                if notional < snap.equity * 0.06:
+                if notional < snap.equity * 0.05:
                     break
                 for o in open_buys.get(best_sym, []):
                     actions.append(PlannedAction("cancel", best_sym, "replace_bid_with_trend", order_id=str(o["id"])))
@@ -405,10 +416,10 @@ def plan_cycle(
                 avail_gross -= notional
                 real_positions.append(best_sym)
 
-        # Engine B: Active Oversold Dip Reversal (3-rule clean trigger)
+        # Engine B: Active Oversold Dip Reversal (Big-3 prioritized, up to remaining slots)
         if (
             len(real_positions) < cfg.max_positions
-            and avail_gross >= snap.equity * 0.08
+            and avail_gross >= snap.equity * 0.06
             and btc_bar.ret_15m > cfg.dip_btc_min_15m
         ):
             dip_cands: list[tuple[float, str]] = []
@@ -421,30 +432,31 @@ def plan_cycle(
                 if q is None or q.spread_bps > 5.0 or q.lead_bps < -1.5:
                     continue
                 if (
-                    st.dd_3h_hi <= -cfg.dip_dd_3h_min
+                    st.dd_3h_hi <= -dip_dd_min
                     and st.min_rsi3_5m <= cfg.dip_rsi_max
                     and st.last_5m_green
                     and st.tbi_5m >= cfg.dip_tbi_min
                 ):
-                    score = (-st.dd_3h_hi) + st.tbi_5m * 0.02
+                    liq_bonus = 0.012 if sym in big3 else 0.0
+                    score = liq_bonus + (-st.dd_3h_hi) + st.tbi_5m * 0.02
                     dip_cands.append((score, sym))
-            if dip_cands:
-                dip_cands.sort(reverse=True)
-                _, best_sym = dip_cands[0]
+            dip_cands.sort(reverse=True)
+            for _, best_sym in dip_cands[: max(0, cfg.max_positions - len(real_positions))]:
                 notional = min(
                     compute_position_notional(snap.equity, bars.get(best_sym), cfg, dd, base_frac=cfg.active_sym_frac),
                     avail_gross,
                     snap.cash * 0.94,
                 )
-                if notional >= snap.equity * 0.06:
-                    for o in open_buys.get(best_sym, []):
-                        actions.append(PlannedAction("cancel", best_sym, "replace_bid_with_dip", order_id=str(o["id"])))
-                    pending_entry[best_sym] = {"sl_pct": cfg.stop_loss_pct, "target_notional": notional, "ts": now}
-                    if bars[best_sym].last_5m_bar_ms > 0:
-                        bar_acted[best_sym] = bars[best_sym].last_5m_bar_ms
-                    actions.append(PlannedAction("market_buy", best_sym, "active_dip_reversal", notional=notional))
-                    avail_gross -= notional
-                    real_positions.append(best_sym)
+                if notional < snap.equity * 0.05:
+                    break
+                for o in open_buys.get(best_sym, []):
+                    actions.append(PlannedAction("cancel", best_sym, "replace_bid_with_dip", order_id=str(o["id"])))
+                pending_entry[best_sym] = {"sl_pct": cfg.stop_loss_pct, "target_notional": notional, "ts": now}
+                if bars[best_sym].last_5m_bar_ms > 0:
+                    bar_acted[best_sym] = bars[best_sym].last_5m_bar_ms
+                actions.append(PlannedAction("market_buy", best_sym, "active_dip_reversal", notional=notional))
+                avail_gross -= notional
+                real_positions.append(best_sym)
 
     # 9. Engine C: Passive Flash-Wick Resting Bids on remaining slots (<= 24% per order)
     if len(real_positions) >= cfg.max_positions or avail_gross < snap.equity * 0.06:
