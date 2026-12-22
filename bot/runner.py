@@ -186,7 +186,7 @@ class RaceRunner:
         )
         return True
 
-    def _execute_sell_chunked(self, act: PlannedAction, spec: InstrumentSpec) -> None:
+    def _execute_sell_chunked(self, act: PlannedAction, spec: InstrumentSpec, max_order_usd: float = 24000.0, est_px: float = 0.0) -> None:
         if act.qty is None or act.qty <= 0:
             return
         remaining = act.qty
@@ -195,6 +195,8 @@ class RaceRunner:
             attempts += 1
             cap = self._cached_vol_cap(act.symbol)
             chunk = min(remaining, cap * 0.94) if cap is not None else remaining
+            if est_px > 0 and max_order_usd > 0:
+                chunk = min(chunk, max_order_usd / est_px)
             q_str = quantize_qty(chunk, spec)
             if not q_str:
                 break
@@ -236,7 +238,7 @@ class RaceRunner:
                 self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc))
                 return
 
-    def _execute_action(self, act: PlannedAction, quotes: dict[str, Any] | None = None) -> None:
+    def _execute_action(self, act: PlannedAction, quotes: dict[str, Any] | None = None, equity: float = 100000.0) -> None:
         if act.kind == "cancel":
             if not act.order_id:
                 return
@@ -255,46 +257,73 @@ class RaceRunner:
             self.logger.emit("skip_untradable", symbol=act.symbol, kind=act.kind)
             return
 
+        max_order_usd = max(5000.0, equity * 0.24)
+        est_px = act.limit_price or (quotes[act.symbol].kraken_mid if quotes and act.symbol in quotes else 0.0)
+
         if act.kind in ("limit_sell", "market_sell"):
-            self._execute_sell_chunked(act, spec)
+            self._execute_sell_chunked(act, spec, max_order_usd=max_order_usd, est_px=est_px)
             return
 
         min_buy_notional = 20.0 if act.reason == "min_fills_gate_shield" else 800.0
-        est_px = act.limit_price or (quotes[act.symbol].kraken_mid if quotes and act.symbol in quotes else 0.0)
         if est_px <= 0:
             return
 
         if act.kind == "limit_buy":
             if act.qty is None or act.limit_price is None:
                 return
-            target_qty = act.qty
+            target_qty = min(act.qty, max_order_usd / est_px)
         elif act.kind == "market_buy":
             if act.notional is None or act.notional < 5.0:
                 return
-            target_qty = act.notional / est_px
+            # Auto-slice market buys > 24% equity into <= 24% chunks to satisfy venue per-order equity cap
+            remaining_usd = act.notional
+            slices = 0
+            while remaining_usd >= min_buy_notional and slices < 3:
+                slices += 1
+                slice_usd = min(remaining_usd, max_order_usd)
+                ok = self._execute_single_buy("market_buy", act.symbol, act.reason, slice_usd / est_px, est_px, None, spec, min_buy_notional)
+                if not ok:
+                    break
+                remaining_usd -= slice_usd
+                if remaining_usd >= min_buy_notional and not self.dry_run:
+                    time.sleep(0.35)
+            return
         else:
             return
 
+        self._execute_single_buy("limit_buy", act.symbol, act.reason, target_qty, est_px, act.limit_price, spec, min_buy_notional)
+
+    def _execute_single_buy(
+        self,
+        kind: str,
+        symbol: str,
+        reason: str,
+        target_qty: float,
+        est_px: float,
+        limit_price: float | None,
+        spec: InstrumentSpec,
+        min_buy_notional: float,
+    ) -> bool:
         for attempt in range(4):
-            cap = self._cached_vol_cap(act.symbol)
+            cap = self._cached_vol_cap(symbol)
             qty_use = min(target_qty, cap * 0.94) if cap is not None else target_qty
             if qty_use * est_px < min_buy_notional:
                 if attempt > 0:
                     self.logger.emit(
                         "skip_thin_vol_cap",
-                        symbol=act.symbol,
+                        symbol=symbol,
                         cap_qty=round(qty_use, 8),
                         cap_usd=round(qty_use * est_px, 2),
                     )
-                return
+                return False
 
-            if act.kind == "limit_buy":
+            if kind == "limit_buy":
                 q_str = quantize_qty(qty_use, spec)
-                p_str = quantize_price(act.limit_price, spec, round_down=True)  # type: ignore[arg-type]
+                p_str = quantize_price(limit_price, spec, round_down=True)  # type: ignore[arg-type]
                 if not q_str or not p_str:
-                    return
+                    return False
                 order_req: dict[str, Any] = {
-                    "symbol": act.symbol,
+                    "symbol": symbol,
                     "asset_class": ASSET_CLASS_CRYPTO,
                     "side": "buy",
                     "type": "limit",
@@ -306,7 +335,7 @@ class RaceRunner:
             else:
                 notional_use = qty_use * est_px
                 order_req = {
-                    "symbol": act.symbol,
+                    "symbol": symbol,
                     "asset_class": ASSET_CLASS_CRYPTO,
                     "side": "buy",
                     "type": "market",
@@ -316,20 +345,20 @@ class RaceRunner:
                 sent_qty = qty_use
 
             try:
-                tag = act.reason if attempt == 0 else f"{act.reason}_volcap"
-                self._send_order_once(order_req, tag)
-                return
+                tag = reason if attempt == 0 else f"{reason}_volcap"
+                return self._send_order_once(order_req, tag)
             except OrderRefusedError as exc:
                 if exc.reason == "volume_cap":
                     new_cap = exc.max_qty * 0.92 if exc.max_qty is not None else sent_qty * 0.45
-                    ttl = 65.0 if act.kind == "market_buy" else 300.0
-                    self.vol_cap_cache[act.symbol] = (new_cap, time.time() + ttl)
+                    ttl = 65.0 if kind == "market_buy" else 300.0
+                    self.vol_cap_cache[symbol] = (new_cap, time.time() + ttl)
                     continue
-                self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc))
-                return
+                self.logger.emit("order_err", symbol=symbol, reason=reason, error=str(exc))
+                return False
             except Exception as exc:
-                self.logger.emit("order_err", symbol=act.symbol, reason=act.reason, error=str(exc))
-                return
+                self.logger.emit("order_err", symbol=symbol, reason=reason, error=str(exc))
+                return False
+        return False
 
     def step(self) -> None:
         snap = self._build_snapshot()
@@ -342,11 +371,11 @@ class RaceRunner:
         cancels = [a for a in actions if a.kind == "cancel"]
         orders = [a for a in actions if a.kind != "cancel"]
         for act in cancels:
-            self._execute_action(act, quotes)
+            self._execute_action(act, quotes, equity=snap.equity)
         if cancels and orders and not self.dry_run:
             time.sleep(0.45)  # allow 250ms crypto cancel delay to settle
         for act in orders:
-            self._execute_action(act, quotes)
+            self._execute_action(act, quotes, equity=snap.equity)
 
         self.logger.emit(
             "heartbeat",

@@ -75,7 +75,7 @@ def _http_json(url: str, timeout: float = 8.0) -> Any:
     if url.startswith("https://api.binance.com/"):
         urls.append(url.replace("https://api.binance.com/", "https://data-api.binance.vision/", 1))
     last_exc: Exception | None = None
-    for attempt in range(2):
+    for attempt in range(3):
         for target in urls:
             try:
                 req = Request(target, headers={"User-Agent": "pc-race-02/1.0", "Accept": "application/json"})
@@ -83,7 +83,7 @@ def _http_json(url: str, timeout: float = 8.0) -> Any:
                     return json.loads(resp.read().decode("utf-8"))
             except Exception as exc:
                 last_exc = exc
-        time.sleep(0.35)
+        time.sleep(0.4 * (attempt + 1))
     raise last_exc if last_exc is not None else RuntimeError(f"request failed: {url}")
 
 
@@ -162,19 +162,12 @@ class MarketFeed:
 
     def fetch_quotes(self) -> dict[str, QuoteSnap]:
         self.refresh_funding_if_stale()
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            f_kr = pool.submit(self._fetch_kraken_tickers)
-            f_bn = pool.submit(self._fetch_binance_books)
-            f_cb = pool.submit(self._fetch_coinbase_majors)
-            kraken = f_kr.result()
-            try:
-                binance = f_bn.result()
-            except Exception:
-                binance = {}
-            try:
-                coinbase = f_cb.result()
-            except Exception:
-                coinbase = {}
+        kraken = self._fetch_kraken_tickers()
+        try:
+            binance = self._fetch_binance_books()
+        except Exception:
+            binance = {}
+        coinbase: dict[str, float] = {}
 
         out: dict[str, QuoteSnap] = {}
         for sym, kpair, bsym, _ in self.universe:
@@ -326,15 +319,13 @@ class MarketFeed:
         now = time.time()
         if now - self.bars_ts < max_age_sec and len(self.bar_cache) >= len(self.universe):
             return self.bar_cache
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {pool.submit(self._fetch_symbol_bars, sym, bsym): sym for sym, _, bsym, _ in self.universe}
-            for fut, sym in futures.items():
-                try:
-                    stats = fut.result()
-                    if stats is not None:
-                        self.bar_cache[sym] = stats
-                except Exception:
-                    pass
+        for sym, _, bsym, _ in self.universe:
+            try:
+                stats = self._fetch_symbol_bars(sym, bsym)
+                if stats is not None:
+                    self.bar_cache[sym] = stats
+            except Exception:
+                pass
         if self.bar_cache:
             self.bars_ts = now
         return self.bar_cache

@@ -38,15 +38,16 @@ class StrategyConfig:
     trail_dist_pct: float = 0.0080
     breakeven_floor_pct: float = 0.0026
     max_hold_sec: float = 8.0 * 3600.0
-    # Sizing & portfolio protection (majors-focused tournament convexity)
-    base_sym_frac: float = 0.45
-    max_sym_frac: float = 0.48
+    # Sizing & portfolio protection (respects venue 25% per-order equity limit via 24% slices!)
+    base_sym_frac: float = 0.24
+    max_sym_frac: float = 0.24
+    max_single_order_frac: float = 0.24
     reclaim_sym_frac: float = 0.45
     impulse_sym_frac: float = 0.45
     max_gross_frac: float = 0.95
     max_positions: int = 2
     max_resting_bids: int = 6
-    max_resting_notional_frac: float = 1.85
+    max_resting_notional_frac: float = 1.60
     buying_power_reserve_usd: float = 15000.0
     # Correlated shock cap, drawdown & profit-lock shields
     max_shock_fills: int = 2
@@ -455,7 +456,7 @@ def plan_cycle(
                     avail_gross -= notional
                     real_positions.append(best_sym)
 
-    # 9. Engine 1: Passive Flash-Wick Resting Bids on remaining slots
+    # 9. Engine 1: Passive Flash-Wick Resting Bids (capped at <=24% per order; post-fill topup scales to 45%!)
     if len(real_positions) >= cfg.max_positions or avail_gross < snap.equity * 0.06:
         for sym, orders in open_buys.items():
             for o in orders:
@@ -499,6 +500,7 @@ def plan_cycle(
         target_px = q.kraken_mid * (1.0 - drop)
         notional = min(
             compute_position_notional(snap.equity, bars.get(sym), cfg, dd),
+            snap.equity * cfg.max_single_order_frac,
             avail_gross,
             snap.cash * 0.94,
         )
