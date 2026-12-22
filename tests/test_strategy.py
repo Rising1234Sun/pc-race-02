@@ -126,7 +126,7 @@ class TestStrategyPlanner(unittest.TestCase):
         self.assertEqual(len(buys), 6)
         for a in buys:
             self.assertLessEqual((a.qty or 0.0) * (a.limit_price or 0.0), 24001.0)
-            self.assertLess(a.limit_price, quotes[a.symbol].kraken_mid * 0.989)
+            self.assertLess(a.limit_price, quotes[a.symbol].kraken_mid * 0.9895)
 
     def test_trend_follow_leader_triggers_in_uptrend(self) -> None:
         quotes = {

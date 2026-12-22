@@ -74,11 +74,12 @@ class BarStats:
 
 
 def _http_json(url: str, timeout: float = 8.0) -> Any:
-    urls = [url]
     if url.startswith("https://api.binance.com/"):
-        urls.append(url.replace("https://api.binance.com/", "https://data-api.binance.vision/", 1))
+        urls = [url.replace("https://api.binance.com/", "https://data-api.binance.vision/", 1), url]
+    else:
+        urls = [url]
     last_exc: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(2):
         for target in urls:
             try:
                 req = Request(target, headers={"User-Agent": "pc-race-02/1.0", "Accept": "application/json"})
@@ -86,7 +87,7 @@ def _http_json(url: str, timeout: float = 8.0) -> Any:
                     return json.loads(resp.read().decode("utf-8"))
             except Exception as exc:
                 last_exc = exc
-        time.sleep(0.4 * (attempt + 1))
+        time.sleep(0.35)
     raise last_exc if last_exc is not None else RuntimeError(f"request failed: {url}")
 
 

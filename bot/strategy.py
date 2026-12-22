@@ -11,22 +11,23 @@ from .feeds import BarStats, QuoteSnap
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    # Engine A: Active Uptrend Leader Riding (v8 Big-3 priority + time-adaptive sprint)
+    # Engine A: Active Uptrend Leader Riding (anti-exhaustion top filter!)
     trend_btc_1h_min: float = 0.0020
-    trend_btc_4h_min: float = 0.0035
+    trend_btc_4h_min: float = 0.0030
     trend_btc_15m_min: float = -0.0010
-    trend_sym_1h_min: float = 0.0025
-    trend_sym_15m_max: float = 0.0150
-    trend_tbi_min: float = 0.05
-    # Engine B: Active Oversold Dip Reversal
-    dip_dd_3h_min: float = 0.0150
-    dip_rsi_max: float = 35.0
-    dip_tbi_min: float = 0.05
-    dip_btc_min_15m: float = -0.0035
+    trend_sym_1h_min: float = 0.0022
+    trend_sym_15m_max: float = 0.0140
+    trend_max_ext_ema3h: float = 0.0155
+    trend_tbi_min: float = 0.04
+    # Engine B: Active Oversold Dip Reversal (calibrated for intraday -1.1%..-2.0% swing bounces)
+    dip_dd_3h_min: float = 0.0135
+    dip_rsi_max: float = 38.0
+    dip_tbi_min: float = 0.04
+    dip_btc_min_15m: float = -0.0040
     # Engine C: Passive Flash-Wick Resting Bids on idle capacity
-    min_wick_drop: float = 0.0125
-    atr_wick_mult: float = 3.6
-    max_wick_drop: float = 0.030
+    min_wick_drop: float = 0.0110
+    atr_wick_mult: float = 3.4
+    max_wick_drop: float = 0.028
     # Exit parameters: tight stop, fast breakeven lock, TP1 maker + UNCAPPED trailing runner
     stop_loss_pct: float = 0.0130
     wick_stop_loss_pct: float = 0.0220
@@ -224,6 +225,11 @@ def plan_cycle(
         if q is None or qty <= 0:
             continue
         meta = pos_meta[sym]
+        if meta.get("is_micro") and qty * q.kraken_mid >= 250.0:
+            meta["is_micro"] = False
+            meta["entry"] = p.get("avg_entry") or q.kraken_mid
+            meta["sl"] = float(meta["entry"]) * (1.0 - cfg.wick_stop_loss_pct)
+            meta["initial_qty"] = qty
         if meta.get("is_micro"):
             if q.lead_bps <= -0.5 or (now - float(meta["entry_ts"])) >= 120.0:
                 actions.append(PlannedAction("market_sell", sym, "micro_gate_exit", qty=qty))
@@ -299,15 +305,18 @@ def plan_cycle(
     if (
         time_to_end <= cfg.gate_shield_start_sec_before_end
         and snap.window_fills < cfg.target_min_fills
-        and "BTC-USD" not in active_syms
         and now - float(state.get("last_micro_ts", 0.0)) >= cfg.micro_gate_interval_sec
     ):
-        btc_q = quotes.get("BTC-USD")
-        if btc_q is not None and btc_q.spread_bps <= 1.5 and btc_q.lead_bps >= -1.0:
-            state["last_micro_ts"] = now
-            actions.append(
-                PlannedAction("market_buy", "BTC-USD", "min_fills_gate_shield", notional=cfg.micro_gate_notional_usd)
-            )
+        for gate_sym in ("BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD", "DOGE-USD", "LTC-USD"):
+            if gate_sym in active_syms:
+                continue
+            gq = quotes.get(gate_sym)
+            if gq is not None and gq.spread_bps <= 4.0 and gq.lead_bps >= -2.5:
+                state["last_micro_ts"] = now
+                actions.append(
+                    PlannedAction("market_buy", gate_sym, "min_fills_gate_shield", notional=cfg.micro_gate_notional_usd)
+                )
+                break
 
     # 6. Champion profit-lock shield: once >= +1.80% (+$1,800), stop opening new big risk!
     if profit_pct >= cfg.profit_lock_stop_new_pct:
@@ -390,6 +399,7 @@ def plan_cycle(
                     and st.ema_3h_5m > 0
                     and st.prev_5m_close > st.ema_1h_5m
                     and st.ema_1h_5m > st.ema_3h_5m
+                    and st.prev_5m_close <= st.ema_3h_5m * (1.0 + cfg.trend_max_ext_ema3h)
                     and st.ret_1h >= tr_sym_1h
                     and st.ret_15m <= cfg.trend_sym_15m_max
                     and st.tbi_5m >= cfg.trend_tbi_min
